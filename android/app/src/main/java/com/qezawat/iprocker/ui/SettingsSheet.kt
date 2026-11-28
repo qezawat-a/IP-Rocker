@@ -503,9 +503,9 @@ fun SettingsSheet(
                 Spacer(Modifier.height(4.dp))
                 SettingToggle(
                     title = "IPv6",
-                    subtitle = "Scans the IPv6 addresses DNS returns for Cloudflare-hosted " +
-                        "sites, plus anything you add below. Random sampling inside " +
-                        "Cloudflare's IPv6 blocks almost never finds a live edge.",
+                    subtitle = "Adds Cloudflare IPv6 edges to the scan, alongside IPv4. " +
+                        "About half the addresses tried are IPv6, plus any addresses " +
+                        "DNS returns for the domains below. Needs IPv6 on your network.",
                     checked = settings.ipv6,
                     onCheckedChange = { v -> onChange { it.copy(ipv6 = v) } },
                 )

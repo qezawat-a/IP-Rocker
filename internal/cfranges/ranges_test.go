@@ -2,6 +2,7 @@ package cfranges
 
 import (
 	"net"
+	"strings"
 	"testing"
 )
 
@@ -172,5 +173,67 @@ func TestParseCustomListRejectsGarbage(t *testing.T) {
 	// A valid entry must not be rejected just because one later line is bad.
 	if _, err := ParseCustomList("1.2.3.0/24\nnot-an-ip"); err == nil {
 		t.Error("a mixed list with a bad line was accepted")
+	}
+}
+
+func TestIPv6EmbedsCloudflareIPv4AndKeepsIPv4(t *testing.T) {
+	src, err := NewSource(Options{IPv4: true, IPv6: true, Seed: 7})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v4, v6 int
+	for i := 0; i < 2000; i++ {
+		ip := src.Random()
+		if ip.To4() != nil {
+			v4++
+			continue
+		}
+		v6++
+		in := false
+		for _, b := range V6EdgePrefixes {
+			_, n, _ := net.ParseCIDR(b.CIDR)
+			if n.Contains(ip) {
+				in = true
+			}
+		}
+		if !in {
+			t.Fatalf("%s is outside the IPv6 edge prefixes", ip)
+		}
+		embedded := net.IP(ip[12:16])
+		found := false
+		for _, n := range src.embedV4.nets {
+			if n.Contains(embedded) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("%s does not embed a Cloudflare IPv4 address", ip)
+		}
+	}
+	if v4 < 700 || v6 < 700 {
+		t.Fatalf("families unbalanced: %d IPv4, %d IPv6", v4, v6)
+	}
+}
+
+func TestIPv6OnlyAndNeighbours(t *testing.T) {
+	src, err := NewSource(Options{IPv6: true, Seed: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ip := net.ParseIP("2606:4700::6810:84e5")
+	nb := src.NeighborsOf(ip, 4, 8)
+	if len(nb) != 8 {
+		t.Fatalf("want 8 IPv6 neighbours, got %d", len(nb))
+	}
+	for _, n := range nb {
+		if n.To4() != nil || !strings.HasPrefix(n.String(), "2606:4700::6810:84") {
+			t.Fatalf("unexpected neighbour %s", n)
+		}
+	}
+	for i := 0; i < 200; i++ {
+		if src.Random().To4() != nil {
+			t.Fatal("IPv6-only source produced an IPv4 address")
+		}
 	}
 }

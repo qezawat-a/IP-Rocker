@@ -378,7 +378,9 @@ func (r *ScanRequest) toOptions(listener ProgressListener) (scanner.Options, err
 		ExportMode: r.exportMode,
 	}
 
-	opts.Ranges.IPv4 = !r.ipv6
+	// IPv6 adds Cloudflare's IPv6 edges to the scan; it never turns IPv4 off,
+	// so one scan finds the best address of either family.
+	opts.Ranges.IPv4 = true
 	opts.Ranges.IPv6 = r.ipv6
 
 	if listener != nil {
