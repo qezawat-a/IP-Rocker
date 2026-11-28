@@ -865,6 +865,12 @@ func measureDownload(ctx context.Context, client *http.Client, scheme, host stri
 	n, err := io.Copy(io.Discard, io.LimitReader(resp.Body, cfg.DownloadBytes*2))
 	elapsed := time.Since(start)
 	if err != nil {
+		// A slow path (long IPv6 routes, busy mobile links) can run out of
+		// time mid-transfer. Data was flowing, so measure what arrived
+		// instead of failing an edge that works, just slowly.
+		if n >= 64<<10 && elapsed > 0 {
+			return float64(n) / elapsed.Seconds(), nil
+		}
 		return 0, errors.New(cleanErr(err))
 	}
 	// A truncated transfer means the path cannot sustain traffic even though

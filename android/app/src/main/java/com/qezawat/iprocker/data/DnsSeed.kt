@@ -8,9 +8,9 @@ import java.net.InetAddress
  * for the AAAA records of hostnames served through Cloudflare. The lookup runs on
  * the device, so it sees the same DNS answers the scan's network sees.
  *
- * Only addresses inside Cloudflare's published IPv6 blocks are kept. Random
- * sampling inside those blocks almost never hits a live edge, which is why an
- * IPv6 scan probes these seeds rather than the blocks themselves.
+ * Only addresses inside Cloudflare's published IPv6 blocks are kept. They are
+ * extra seeds: the scanner itself generates IPv6 candidates inside Cloudflare's
+ * edge prefixes, alongside IPv4.
  *
  * Blocking: call from Dispatchers.IO.
  */
@@ -72,18 +72,23 @@ object DnsSeed {
 
     /**
      * Builds the settings for a scan. With IPv6 off, [base] passes through
-     * unchanged. With IPv6 on, the discovered addresses are the scan's whole
-     * scope, together with anything the user typed in Extra CIDRs / IPs. Throws
-     * when DNS finds nothing, so the caller can show the reason.
+     * unchanged. With IPv6 on, the addresses DNS found are added on top of the
+     * normal scan, which already draws IPv4 and IPv6 edges itself, so the
+     * count and the IPv4 ranges stay as the user set them. Never throws: a
+     * network without IPv6 DNS answers just gets a note.
      */
     fun prepare(base: ScanSettings): Prepared {
         if (!base.ipv6) return Prepared(base, null)
 
-        val lookup = lookup(base.extraDomains)
+        val lookup = try {
+            lookup(base.extraDomains)
+        } catch (e: Exception) {
+            Lookup(emptyList(), emptyMap())
+        }
         if (lookup.addresses.isEmpty()) {
-            throw IllegalStateException(
-                "DNS gave no Cloudflare IPv6 address on this network. " +
-                    "Check that IPv6 works here (test-ipv6.com), then try again.",
+            return Prepared(
+                base,
+                "DNS gave no Cloudflare IPv6 address here; scanning the built-in IPv4 and IPv6 ranges.",
             )
         }
 
@@ -92,17 +97,8 @@ object DnsSeed {
             .filter { it.isNotEmpty() }
             .joinToString(separator)
 
-        val summary = lookup.perDomain.entries.joinToString(", ") { "${it.key} ${it.value}" }
-        val note = "DNS found ${lookup.addresses.size} IPv6 addresses ($summary)."
-
-        return Prepared(
-            base.copy(
-                customRanges = merged,
-                onlyCustomRanges = true,
-                count = lookup.addresses.size,
-            ),
-            note,
-        )
+        val note = "Scanning IPv4 and IPv6, plus ${lookup.addresses.size} IPv6 addresses from DNS."
+        return Prepared(base.copy(customRanges = merged), note)
     }
 
     /** Splits the user's domain field into hostnames, dropping anything that is not one. */

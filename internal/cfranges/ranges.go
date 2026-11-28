@@ -40,9 +40,8 @@ type Block struct {
 // It is exposed (and named) for callers that want to inspect the built-in set.
 var V4Blocks = loadDefaultBlocks()
 
-// V6Blocks is Cloudflare's published IPv6 space (cloudflare.com/ips-v6). Edges
-// sit in sparse sub-prefixes, so uniform sampling inside these blocks rarely
-// hits a live address; pair IPv6 scans with prefixes already known to work.
+// V6Blocks is Cloudflare's published IPv6 space (cloudflare.com/ips-v6), used
+// to check that an address belongs to Cloudflare.
 var V6Blocks = []Block{
 	{CIDR: "2400:cb00::/32", Weight: 1.0},
 	{CIDR: "2606:4700::/32", Weight: 1.0},
@@ -51,6 +50,32 @@ var V6Blocks = []Block{
 	{CIDR: "2405:8100::/32", Weight: 1.0},
 	{CIDR: "2a06:98c0::/29", Weight: 1.0},
 	{CIDR: "2c0f:f248::/32", Weight: 1.0},
+}
+
+// V6EdgePrefixes are the /48s Cloudflare actually serves proxied sites from.
+// Uniform sampling inside the /32s above almost never lands in an announced
+// prefix, which is why IPv6 scans used to find only a handful of addresses.
+// Real edge addresses carry an IPv4 edge address in their low 32 bits
+// (cloudflare.com is 2606:4700::6810:84e5, i.e. 104.16.132.229), so
+// candidates are built the same way: prefix + a Cloudflare IPv4 address.
+var V6EdgePrefixes = []Block{
+	{CIDR: "2606:4700::/48", Weight: 4, Note: "cloudflare.com, npmjs.com, udemy.com"},
+	{CIDR: "2606:4700:7::/48", Weight: 2, Note: "speed.cloudflare.com, medium.com"},
+	{CIDR: "2606:4700:10::/48", Weight: 1},
+	{CIDR: "2606:4700:20::/48", Weight: 1},
+	{CIDR: "2606:4700:3030::/48", Weight: 1},
+	{CIDR: "2606:4700:3031::/48", Weight: 1},
+	{CIDR: "2606:4700:3032::/48", Weight: 1},
+	{CIDR: "2606:4700:3033::/48", Weight: 1},
+	{CIDR: "2606:4700:3034::/48", Weight: 1},
+	{CIDR: "2606:4700:3035::/48", Weight: 1},
+	{CIDR: "2606:4700:3036::/48", Weight: 1},
+	{CIDR: "2606:4700:3037::/48", Weight: 1},
+	{CIDR: "2606:4700:4408::/48", Weight: 1, Note: "chatgpt.com"},
+	{CIDR: "2a06:98c1:3101::/48", Weight: 1, Note: "chatgpt.com"},
+	{CIDR: "2a06:98c1:3120::/48", Weight: 1},
+	{CIDR: "2a06:98c1:3121::/48", Weight: 1},
+	{CIDR: "2a06:98c1:58::/48", Weight: 1, Note: "speed.cloudflare.com"},
 }
 
 func loadDefaultBlocks() []Block {
@@ -79,11 +104,50 @@ var KnownDirtySubnets = []string{
 	"141.101.120.0/22",
 }
 
-// Source generates candidate addresses from a weighted block set.
-type Source struct {
+// pool is one address family's weighted ranges.
+type pool struct {
 	nets    []*net.IPNet
 	weights []float64
 	cum     []float64
+	// embed marks nets whose candidates are built as prefix + a Cloudflare
+	// IPv4 address in the low 32 bits.
+	embed []bool
+}
+
+func (p *pool) add(n *net.IPNet, w float64, embed bool) {
+	p.nets = append(p.nets, n)
+	p.weights = append(p.weights, w)
+	p.embed = append(p.embed, embed)
+}
+
+func (p *pool) finish() {
+	p.cum = make([]float64, len(p.weights))
+	var sum float64
+	for i, w := range p.weights {
+		sum += w
+		p.cum[i] = sum
+	}
+}
+
+func (p *pool) empty() bool { return len(p.nets) == 0 }
+
+func (p *pool) pick(rng *rand.Rand) int {
+	total := p.cum[len(p.cum)-1]
+	idx := sort.SearchFloat64s(p.cum, rng.Float64()*total)
+	if idx >= len(p.nets) {
+		idx = len(p.nets) - 1
+	}
+	return idx
+}
+
+// Source generates candidate addresses from a weighted block set.
+type Source struct {
+	v4, v6 pool
+	// v6Share is the fraction of draws taken from the IPv6 pool when both
+	// families are enabled.
+	v6Share float64
+	// embedV4 supplies the IPv4 addresses embedded in IPv6 edge prefixes.
+	embedV4 pool
 	dirty   []*net.IPNet
 	rng     *rand.Rand
 }
@@ -91,8 +155,12 @@ type Source struct {
 // Options configures a Source.
 type Options struct {
 	IPv4 bool
-	// IPv6 adds the built-in Cloudflare IPv6 blocks (V6Blocks) to the pool.
+	// IPv6 adds Cloudflare's IPv6 edge prefixes to the pool. It does not turn
+	// IPv4 off; set IPv4 false for an IPv6-only scan.
 	IPv6 bool
+	// V6Share is the fraction of candidates drawn from IPv6 when both families
+	// are on. Zero means 0.5.
+	V6Share float64
 	// ExtraCIDRs are added to the pool with neutral weight.
 	ExtraCIDRs []string
 	// OnlyExtra treats ExtraCIDRs as the entire scan scope, ignoring the
@@ -146,40 +214,47 @@ func NewSource(opts Options) (*Source, error) {
 	if seed == 0 {
 		seed = rand.Int63()
 	}
-	s := &Source{rng: rand.New(rand.NewSource(seed))}
+	s := &Source{rng: rand.New(rand.NewSource(seed)), v6Share: opts.V6Share}
+	if s.v6Share <= 0 || s.v6Share >= 1 {
+		s.v6Share = 0.5
+	}
 
-	add := func(b Block) error {
-		_, n, err := net.ParseCIDR(strings.TrimSpace(b.CIDR))
+	parse := func(c string) (*net.IPNet, error) {
+		_, n, err := net.ParseCIDR(strings.TrimSpace(c))
 		if err != nil {
-			return fmt.Errorf("bad CIDR %q: %w", b.CIDR, err)
+			return nil, fmt.Errorf("bad CIDR %q: %w", c, err)
 		}
-		w := b.Weight
+		return n, nil
+	}
+	// Scale weight by block size so a /12 is not drawn as often as a /24
+	// purely because both have weight 1.
+	sized := func(n *net.IPNet, w float64) float64 {
 		if w <= 0 {
 			w = 1
 		}
-		// Scale weight by block size so a /12 is not drawn as often as a /24
-		// purely because both have weight 1.
 		ones, bits := n.Mask.Size()
-		size := pow2(bits - ones)
-		s.nets = append(s.nets, n)
-		s.weights = append(s.weights, w*size)
-		return nil
+		return w * pow2(bits-ones)
 	}
 
-	if !opts.OnlyExtra {
-		if opts.IPv4 {
-			for _, b := range V4Blocks {
-				if err := add(b); err != nil {
-					return nil, err
-				}
-			}
+	for _, b := range V4Blocks {
+		n, err := parse(b.CIDR)
+		if err != nil {
+			return nil, err
+		}
+		s.embedV4.add(n, sized(n, b.Weight), false)
+		if opts.IPv4 && !opts.OnlyExtra {
+			s.v4.add(n, sized(n, b.Weight), false)
 		}
 	}
 	if opts.IPv6 && !opts.OnlyExtra {
-		for _, b := range V6Blocks {
-			if err := add(b); err != nil {
+		for _, b := range V6EdgePrefixes {
+			n, err := parse(b.CIDR)
+			if err != nil {
 				return nil, err
 			}
+			// Every edge prefix holds the same embedded IPv4 space, so the
+			// weight alone decides how often each is drawn.
+			s.v6.add(n, b.Weight, true)
 		}
 	}
 	for _, c := range opts.ExtraCIDRs {
@@ -187,12 +262,33 @@ func NewSource(opts Options) (*Source, error) {
 		if c == "" {
 			continue
 		}
-		if err := add(Block{CIDR: c, Weight: 1}); err != nil {
+		n, err := parse(c)
+		if err != nil {
 			return nil, err
 		}
+		if n.IP.To4() != nil {
+			s.v4.add(n, sized(n, 1), false)
+			continue
+		}
+		// A custom IPv6 range is drawn uniformly. Give it a weight that
+		// competes with the built-in prefixes instead of drowning them out
+		// (a /48 is 2^80 addresses).
+		ones, _ := n.Mask.Size()
+		w := 1.0
+		if ones >= 112 {
+			w = pow2(128-ones) / 65536
+		}
+		s.v6.add(n, w, false)
 	}
-	if len(s.nets) == 0 {
+	if s.v4.empty() && s.v6.empty() {
 		return nil, fmt.Errorf("no ranges selected")
+	}
+	s.embedV4.finish()
+	if !s.v4.empty() {
+		s.v4.finish()
+	}
+	if !s.v6.empty() {
+		s.v6.finish()
 	}
 
 	if opts.SkipDirty {
@@ -202,19 +298,14 @@ func NewSource(opts Options) (*Source, error) {
 			}
 		}
 	}
-
-	s.cum = make([]float64, len(s.weights))
-	var sum float64
-	for i, w := range s.weights {
-		sum += w
-		s.cum[i] = sum
-	}
 	return s, nil
 }
 
-// Nets exposes the loaded ranges, used by the neighbour scanner to confirm a
-// candidate still belongs to Cloudflare space.
-func (s *Source) Nets() []*net.IPNet { return s.nets }
+// Nets exposes the loaded scan ranges.
+func (s *Source) Nets() []*net.IPNet {
+	out := append([]*net.IPNet{}, s.v4.nets...)
+	return append(out, s.v6.nets...)
+}
 
 // IsDirty reports whether ip falls inside a known-polluted subnet.
 func (s *Source) IsDirty(ip net.IP) bool {
@@ -226,23 +317,36 @@ func (s *Source) IsDirty(ip net.IP) bool {
 	return false
 }
 
+// draw returns one candidate, which may be dirty.
+func (s *Source) draw() net.IP {
+	useV6 := !s.v6.empty() && (s.v4.empty() || s.rng.Float64() < s.v6Share)
+	if !useV6 {
+		return randomInNet(s.v4.nets[s.v4.pick(s.rng)], s.rng)
+	}
+	i := s.v6.pick(s.rng)
+	n := s.v6.nets[i]
+	if !s.v6.embed[i] {
+		return randomInNet(n, s.rng)
+	}
+	v4 := randomInNet(s.embedV4.nets[s.embedV4.pick(s.rng)], s.rng).To4()
+	out := make(net.IP, net.IPv6len)
+	copy(out, n.IP.To16())
+	copy(out[12:], v4)
+	return out
+}
+
 // Random returns one weighted-random address, skipping dirty subnets.
 func (s *Source) Random() net.IP {
+	var ip net.IP
 	for attempt := 0; attempt < 64; attempt++ {
-		total := s.cum[len(s.cum)-1]
-		r := s.rng.Float64() * total
-		idx := sort.SearchFloat64s(s.cum, r)
-		if idx >= len(s.nets) {
-			idx = len(s.nets) - 1
-		}
-		ip := randomInNet(s.nets[idx], s.rng)
+		ip = s.draw()
 		if !s.IsDirty(ip) {
 			return ip
 		}
 	}
 	// All attempts landed in dirty space; return the last draw anyway rather
 	// than blocking the scan.
-	return randomInNet(s.nets[0], s.rng)
+	return ip
 }
 
 // Stream emits unique random addresses until ctx is done or count is reached.
@@ -286,38 +390,56 @@ func (s *Source) Stream(done <-chan struct{}, count int) <-chan net.IP {
 
 // NeighborsOf returns up to limit addresses adjacent to ip that are still
 // inside Cloudflare space and not dirty. A working edge IP usually sits in a
-// block of working edge IPs, so this converts one hit into many.
+// block of working edge IPs, so this converts one hit into many. For IPv6 the
+// low 32 bits (the embedded IPv4 part) are stepped.
 func (s *Source) NeighborsOf(ip net.IP, radius, limit int) []net.IP {
 	if radius <= 0 || limit <= 0 {
 		return nil
 	}
-	ip4 := ip.To4()
-	if ip4 == nil {
+	var prefix net.IP
+	var low uint32
+	if ip4 := ip.To4(); ip4 != nil {
+		low = binary.BigEndian.Uint32(ip4)
+	} else if ip16 := ip.To16(); ip16 != nil {
+		prefix = ip16
+		low = binary.BigEndian.Uint32(ip16[12:])
+	} else {
 		return nil
 	}
-	base := binary.BigEndian.Uint32(ip4)
 	out := make([]net.IP, 0, limit)
 	for d := 1; d <= radius && len(out) < limit; d++ {
 		for _, delta := range [2]int64{int64(d), -int64(d)} {
-			v := int64(base) + delta
+			v := int64(low) + delta
 			if v < 0 || v > 0xFFFFFFFF {
 				continue
 			}
-			cand := make(net.IP, 4)
-			binary.BigEndian.PutUint32(cand, uint32(v))
+			var cand net.IP
+			if prefix == nil {
+				cand = make(net.IP, 4)
+				binary.BigEndian.PutUint32(cand, uint32(v))
+			} else {
+				cand = make(net.IP, net.IPv6len)
+				copy(cand, prefix)
+				binary.BigEndian.PutUint32(cand[12:], uint32(v))
+			}
 			if s.IsDirty(cand) || !s.contains(cand) {
 				continue
 			}
 			out = append(out, cand)
+			if len(out) >= limit {
+				break
+			}
 		}
 	}
 	return out
 }
 
 func (s *Source) contains(ip net.IP) bool {
-	for _, n := range s.nets {
-		if n.Contains(ip) {
-			return true
+	for _, p := range []*pool{&s.v4, &s.v6} {
+		for _, n := range p.nets {
+			if n.Contains(ip) {
+				return true
+			}
 		}
 	}
 	return false
