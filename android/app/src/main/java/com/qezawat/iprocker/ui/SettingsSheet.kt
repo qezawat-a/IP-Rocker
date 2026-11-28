@@ -358,8 +358,9 @@ fun SettingsSheet(
                 }
                 SettingToggle(
                     title = "Strict mode",
-                    subtitle = "Only accepts addresses that are clean, stable, fast and " +
-                        "WebSocket-capable. Returns far fewer results.",
+                    subtitle = "Only accepts addresses that survive the idle hold, download at " +
+                        "200 KB/s or more and are not flagged as proxy. WebSocket is " +
+                        "required only when a path is set.",
                     checked = settings.strict,
                     onCheckedChange = { v -> onChange { it.copy(strict = v) } },
                 )

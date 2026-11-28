@@ -170,6 +170,9 @@ type Attempt struct {
 	HoldTested bool
 	// WSOk is true when the WebSocket upgrade succeeded.
 	WSOk bool
+	// WSTested is true when a WebSocket upgrade was attempted, so a missing
+	// upgrade can be told apart from "no path configured".
+	WSTested bool
 
 	HTTPStatus int
 	Colo       string
@@ -193,6 +196,15 @@ type Attempt struct {
 	Err string
 }
 
+// addNote appends a note, keeping earlier ones.
+func (a *Attempt) addNote(n string) {
+	if a.Note == "" {
+		a.Note = n
+		return
+	}
+	a.Note += "; " + n
+}
+
 // Ok reports whether this attempt counts as a success.
 func (a Attempt) Ok() bool { return a.Latency > 0 && a.Err == "" }
 
@@ -203,6 +215,51 @@ type Result struct {
 	Mode     string
 	Attempts []Attempt
 	Started  time.Time
+	// Deep holds the one-off deep checks (idle hold, download, upload,
+	// WebSocket) run in Phase 2 on addresses that answered Phase 1. It is nil
+	// when the address was not deep-tested. Its Latency is not a sample and is
+	// never counted towards loss or average latency.
+	Deep *Attempt
+}
+
+// NeedsDeep reports whether cfg asks for any Phase 2 deep check.
+func (c Config) NeedsDeep() bool {
+	return c.HoldDuration > 0 || c.DownloadBytes > 0 || c.UploadBytes > 0 || c.WebSocketPath != ""
+}
+
+// Quick returns a copy of cfg with every deep check disabled, used for the
+// fast Phase 1 sweep. Running the 1 MB download, upload and idle hold on every
+// address at high concurrency split the phone's bandwidth dozens of ways, so
+// every address measured slow and strict mode rejected them all.
+func (c Config) Quick() Config {
+	c.HoldDuration = 0
+	c.DownloadBytes = 0
+	c.UploadBytes = 0
+	c.WebSocketPath = ""
+	c.RequireWebSocket = false
+	return c
+}
+
+// Deep runs the deep checks once against an address that already answered.
+// It is meant to run at low concurrency so the throughput figures reflect the
+// edge, not how many other probes share the link.
+func Deep(ctx context.Context, ip net.IP, cfg Config) Attempt {
+	cfg = cfg.WithDefaults()
+	sni := cfg.SNI
+	if sni == "" {
+		sni = rotatingSNI[mrand.Intn(len(rotatingSNI))]
+	}
+	host := cfg.Host
+	if host == "" {
+		host = sni
+	}
+	scheme := "https"
+	if isHTTPPort(cfg.Port) {
+		scheme = "http"
+	}
+	var att Attempt
+	deepChecks(ctx, ip, sni, host, scheme, cfg, &att)
+	return att
 }
 
 // Probe measures ip according to cfg. It never returns nil.
@@ -390,6 +447,16 @@ func probeHTTP(ctx context.Context, ip net.IP, sni string, cfg Config) Attempt {
 	}
 	att.HTTPOk = true
 
+	if cfg.Mode == ModeHTTP && cfg.NeedsDeep() {
+		deepChecks(ctx, ip, sni, host, scheme, cfg, &att)
+	}
+	return att
+}
+
+// deepChecks runs the idle hold, download, upload and WebSocket checks and
+// records them on att. A truncated download or a required WebSocket upgrade
+// that fails sets att.Err; everything else is recorded as a note.
+func deepChecks(ctx context.Context, ip net.IP, sni, host, scheme string, cfg Config, att *Attempt) {
 	// Idle hold: keep a fresh connection open with no traffic. Filtering that
 	// permits the first request but resets the session shows up here. A failed
 	// hold is recorded but never fatal: mobile carriers routinely reset idle
@@ -408,7 +475,7 @@ func probeHTTP(ctx context.Context, ip net.IP, sni string, cfg Config) Attempt {
 	// HTTP authority. Reusing the config client makes a custom VLESS/Trojan
 	// SNI route /__down to the user's panel, which returns an error and leaves
 	// DL/UP at zero even though the edge is healthy.
-	speedClient := client
+	var speedClient *http.Client
 	var speedTransport *http.Transport
 	if cfg.DownloadBytes > 0 || cfg.UploadBytes > 0 {
 		speedTransport = pinnedTransport(ip, cfg.Port, speedTestHost, cfg.InsecureSkipVerify, cfg.Timeout)
@@ -420,6 +487,10 @@ func probeHTTP(ctx context.Context, ip net.IP, sni string, cfg Config) Attempt {
 			},
 		}
 		defer speedTransport.CloseIdleConnections()
+		// Warm the connection first: a fresh TCP + TLS handshake on a mobile
+		// link costs hundreds of milliseconds, and counting it as transfer
+		// time made every download and upload look several times slower.
+		warmSpeedConnection(ctx, speedClient, scheme, cfg)
 	}
 
 	if cfg.DownloadBytes > 0 {
@@ -441,16 +512,16 @@ func probeHTTP(ctx context.Context, ip net.IP, sni string, cfg Config) Attempt {
 			// is noise, not proof the edge is broken.
 			if strings.Contains(err.Error(), "truncated") {
 				att.Err = "download: " + err.Error()
-				return att
+				return
 			}
 			// An HTTP-level refusal (rate limit, 404, geo-block) means the
 			// speed-test endpoint was unavailable, not that the edge is broken.
 			// Label it "download skipped" so the score layer can distinguish
 			// "endpoint refused" from "transfer started but moved no data".
 			if isEndpointError(err) {
-				att.Note = "download skipped: " + err.Error()
+				att.addNote("download skipped: " + err.Error())
 			} else {
-				att.Note = "download: " + err.Error()
+				att.addNote("download: " + err.Error())
 			}
 		} else {
 			att.DownloadBps = bps
@@ -465,21 +536,20 @@ func probeHTTP(ctx context.Context, ip net.IP, sni string, cfg Config) Attempt {
 			// evaluation turns this into an unusable candidate. This keeps a
 			// bidirectional test from being reported as healthy after timeout.
 			att.UploadBps = 0
-			att.Note = "upload: " + err.Error()
+			att.addNote("upload: " + err.Error())
 		} else {
 			att.UploadBps = bps
 		}
 	}
 
 	if cfg.WebSocketPath != "" {
+		att.WSTested = true
 		att.WSOk = websocketCheck(ctx, ip, sni, host, cfg)
 		if cfg.RequireWebSocket && !att.WSOk {
 			att.Err = "WebSocket upgrade failed on this edge"
-			return att
+			return
 		}
 	}
-
-	return att
 }
 
 const browserUA = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"
@@ -746,6 +816,26 @@ func readWithTimeout(ctx context.Context, conn net.Conn, max int64) (int64, erro
 	}
 }
 
+// warmSpeedConnection opens (and leaves idle in the pool) a connection to the
+// speed-test host so the following transfers reuse it. Errors are ignored: the
+// transfers report their own failures.
+func warmSpeedConnection(ctx context.Context, client *http.Client, scheme string, cfg Config) {
+	reqCtx, cancel := context.WithTimeout(ctx, cfg.Timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet,
+		fmt.Sprintf("%s://%s%s", scheme, speedTestHost, cfg.TracePath), nil)
+	if err != nil {
+		return
+	}
+	req.Header.Set("User-Agent", browserUA)
+	resp, err := client.Do(req)
+	if err != nil {
+		return
+	}
+	io.Copy(io.Discard, io.LimitReader(resp.Body, 8<<10))
+	resp.Body.Close()
+}
+
 // measureDownload times a payload fetch through the pinned edge. host is the
 // endpoint authority, kept at speedTestHost so the request reaches a host that
 // actually serves /__down.
@@ -761,7 +851,6 @@ func measureDownload(ctx context.Context, client *http.Client, scheme, host stri
 	req.Host = host
 	req.Header.Set("User-Agent", browserUA)
 
-	start := time.Now()
 	resp, err := client.Do(req)
 	if err != nil {
 		return 0, errors.New(cleanErr(err))
@@ -770,6 +859,9 @@ func measureDownload(ctx context.Context, client *http.Client, scheme, host stri
 	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
 		return 0, fmt.Errorf("HTTP %d from download endpoint", resp.StatusCode)
 	}
+	// Time the body only: the request round trip is latency, already
+	// measured by Phase 1, not throughput.
+	start := time.Now()
 	n, err := io.Copy(io.Discard, io.LimitReader(resp.Body, cfg.DownloadBytes*2))
 	elapsed := time.Since(start)
 	if err != nil {

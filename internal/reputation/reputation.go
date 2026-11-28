@@ -69,10 +69,10 @@ type Info struct {
 // ipwhoResponse is the subset of the ipwho.is response we consume. The service
 // needs no API key and returns connection type and abuse flags.
 type ipwhoResponse struct {
-	Success bool   `json:"success"`
-	Message string `json:"message"`
-	Country string `json:"country"`
-	City    string `json:"city"`
+	Success    bool   `json:"success"`
+	Message    string `json:"message"`
+	Country    string `json:"country"`
+	City       string `json:"city"`
 	Connection struct {
 		ASN  int    `json:"asn"`
 		Org  string `json:"org"`
@@ -92,6 +92,24 @@ var client = &http.Client{Timeout: 5 * time.Second}
 // failures return an Info with Err set rather than nil, because a single
 // provider outage must never make a working edge look malicious.
 func Lookup(ctx context.Context, ip string) *Info {
+	// The free provider throttles bursts with HTTP 429; back off and retry a
+	// couple of times before giving up on the address.
+	var info *Info
+	for attempt := 0; attempt < 3; attempt++ {
+		info = lookupOnce(ctx, ip)
+		if info.Err == "" || !strings.Contains(info.Err, "HTTP 429") {
+			return info
+		}
+		select {
+		case <-ctx.Done():
+			return info
+		case <-time.After(time.Duration(attempt+1) * 1500 * time.Millisecond):
+		}
+	}
+	return info
+}
+
+func lookupOnce(ctx context.Context, ip string) *Info {
 	url := "https://ipwho.is/" + ip
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -118,11 +136,11 @@ func Lookup(ctx context.Context, ip string) *Info {
 	}
 
 	info := &Info{
-		Country:      r.Country,
-		City:         r.City,
-		Org:          r.Connection.Org,
-		CompanyName:  r.Connection.Org,
-		ASN:          fmt.Sprintf("AS%d", r.Connection.ASN),
+		Country:     r.Country,
+		City:        r.City,
+		Org:         r.Connection.Org,
+		CompanyName: r.Connection.Org,
+		ASN:         fmt.Sprintf("AS%d", r.Connection.ASN),
 	}
 	orgISP := strings.ToLower(r.Connection.Org + " " + r.Connection.ISP)
 	t := strings.ToLower(r.Connection.Type)
