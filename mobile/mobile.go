@@ -46,30 +46,30 @@ type ProgressListener interface {
 // ScanRequest is built field by field from Kotlin, because gomobile cannot pass
 // a struct literal across the boundary.
 type ScanRequest struct {
-	ipv6 bool
-	count          int32
-	concurrency    int32
-	port           int32
-	mode           string
-	tries          int32
-	timeoutMs      int32
-	holdMs         int32
-	longTest       bool
-	longTestMs     int32
-	downloadBytes  int64
-	uploadBytes    int64
-	sni            string
-	host           string
-	wsPath         string
-	ports          string
-	minSpeedKBps   float64
-	requireWS bool
-	strict    bool
-	extraCIDRs     string
-	onlyExtra      bool
-	topN           int32
-	exportMode     string
-	importMode     string // "comma" or "lines"
+	ipv6          bool
+	count         int32
+	concurrency   int32
+	port          int32
+	mode          string
+	tries         int32
+	timeoutMs     int32
+	holdMs        int32
+	longTest      bool
+	longTestMs    int32
+	downloadBytes int64
+	uploadBytes   int64
+	sni           string
+	host          string
+	wsPath        string
+	ports         string
+	minSpeedKBps  float64
+	requireWS     bool
+	strict        bool
+	extraCIDRs    string
+	onlyExtra     bool
+	topN          int32
+	exportMode    string
+	importMode    string // "comma" or "lines"
 }
 
 // NewScanRequest returns a request preloaded with defaults tuned for a phone on
@@ -122,7 +122,7 @@ func (r *ScanRequest) SetRequireWebSocket(v bool) { r.requireWS = v }
 func (r *ScanRequest) SetStrict(v bool)           { r.strict = v }
 func (r *ScanRequest) SetTopN(v int32)            { r.topN = v }
 func (r *ScanRequest) SetExportMode(v string)     { r.exportMode = v }
-func (r *ScanRequest) SetIPv6(v bool) { r.ipv6 = v }
+func (r *ScanRequest) SetIPv6(v bool)             { r.ipv6 = v }
 func (r *ScanRequest) SetImportMode(v string)     { r.importMode = v }
 func (r *ScanRequest) SetExtraCIDRs(v string)     { r.extraCIDRs = v }
 func (r *ScanRequest) SetOnlyExtra(v bool)        { r.onlyExtra = v }
@@ -302,6 +302,11 @@ func (r *ScanRequest) toOptions(listener ProgressListener) (scanner.Options, err
 	crit := score.DefaultCriteria()
 	if r.strict {
 		crit = score.StrictCriteria()
+		// Strict cannot demand a WebSocket upgrade when no path was given:
+		// nothing is tested, so every address used to fail.
+		if strings.TrimSpace(r.wsPath) == "" {
+			crit.RequireWebSocket = false
+		}
 	}
 	if r.requireWS {
 		crit.RequireWebSocket = true
@@ -343,7 +348,7 @@ func (r *ScanRequest) toOptions(listener ProgressListener) (scanner.Options, err
 	opts := scanner.Options{
 		// Reputation is part of every app scan (see README). The app has no
 		// separate toggle yet, so it runs by default; strict mode relies on it.
-		Reputation: true,
+		Reputation:  true,
 		Count:       int(r.count),
 		Concurrency: int(r.concurrency),
 		Ports:       ports,

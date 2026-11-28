@@ -94,12 +94,12 @@ func TestSingboxJSON(t *testing.T) {
 	out := SingboxJSON(testTemplate(), sampleEndpoints)
 	var doc struct {
 		Outbounds []struct {
-			Type  string `json:"type"`
-			Tag   string `json:"tag"`
+			Type   string `json:"type"`
+			Tag    string `json:"tag"`
 			Server string `json:"server"`
-			Port  int    `json:"server_port"`
-			UUID  string `json:"uuid"`
-			TLS   struct {
+			Port   int    `json:"server_port"`
+			UUID   string `json:"uuid"`
+			TLS    struct {
 				Enabled bool   `json:"enabled"`
 				SNI     string `json:"server_name"`
 			} `json:"tls"`

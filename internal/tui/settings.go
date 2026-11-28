@@ -72,7 +72,6 @@ var (
 	minSpeedValues = []float64{0, 100, 250, 500, 1000, 2000, 5000}
 	uploadPills    = pills("Off", "128 KB", "512 KB", "1 MB", "2 MB")
 	uploadValues   = []int64{0, 128 << 10, 512 << 10, 1 << 20, 2 << 20}
-	onOffPills     = pills("On", "Off")
 	offOnPills     = pills("Off", "On")
 	topPills       = pills("10", "25", "50", "100", "All")
 	topValues      = []int{10, 25, 50, 100, 0}

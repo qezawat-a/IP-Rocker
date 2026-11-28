@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,6 +26,8 @@ const (
 	PhaseIdle Phase = iota
 	PhaseProbing
 	PhaseNeighbors
+	PhaseDeep
+	PhaseReputation
 	PhaseDone
 )
 
@@ -34,6 +37,10 @@ func (p Phase) String() string {
 		return "probing"
 	case PhaseNeighbors:
 		return "expanding around hits"
+	case PhaseDeep:
+		return "phase 2 · deep testing"
+	case PhaseReputation:
+		return "checking reputation"
 	case PhaseDone:
 		return "done"
 	default:
@@ -66,6 +73,13 @@ type Options struct {
 	NeighborRadius int
 	NeighborPerHit int
 	NeighborMax    int
+
+	// DeepMax caps how many answering addresses get the Phase 2 deep checks
+	// (idle hold, download, upload, WebSocket), fastest first. DeepConcurrency
+	// is how many run at once; it is kept low on purpose so throughput is not
+	// split across dozens of parallel transfers.
+	DeepMax         int
+	DeepConcurrency int
 
 	// TopN, when > 0, caps how many candidates are kept for the report and
 	// export. It mirrors the TUI's "Phase 2 picks" — the scan still probes
@@ -112,6 +126,12 @@ func (o Options) WithDefaults() Options {
 	}
 	if o.NeighborMax <= 0 {
 		o.NeighborMax = 300
+	}
+	if o.DeepMax <= 0 {
+		o.DeepMax = 120
+	}
+	if o.DeepConcurrency <= 0 {
+		o.DeepConcurrency = 4
 	}
 	// The address family is chosen by the caller (Ranges.IPv4 / Ranges.IPv6).
 	if !o.Ranges.IPv4 && !o.Ranges.IPv6 {
@@ -189,7 +209,9 @@ type Scanner struct {
 
 // New builds a Scanner.
 func New(opts Options) *Scanner {
-	return &Scanner{opts: opts}
+	// Defaults were never applied before, which silently disabled neighbour
+	// expansion (NeighborMax 0) for every app scan.
+	return &Scanner{opts: opts.WithDefaults()}
 }
 
 // Run executes a full hunt and blocks until it finishes or ctx is cancelled.
@@ -218,9 +240,13 @@ func (s *Scanner) Run(ctx context.Context) (*Report, error) {
 		Phase: PhaseProbing,
 		Total: int64(s.opts.Count) * int64(len(s.opts.Ports)),
 	})
+	// Phase 1 is a fast reachability sweep: TLS + /cdn-cgi/trace only. The
+	// expensive checks run in Phase 2 on the addresses that answered.
+	deepCfg := s.opts.Probe
+	quick := s.opts.Probe.Quick()
 	done := ctx.Done()
 	stream := src.Stream(done, s.opts.Count)
-	hitIPs := s.probeStream(ctx, stream, collect)
+	hitIPs := s.probeStream(ctx, stream, quick, collect)
 
 	// Pass 2: expand around every address that answered, since Cloudflare
 	// allocates working edges in contiguous runs.
@@ -264,55 +290,60 @@ func (s *Scanner) Run(ctx context.Context) (*Report, error) {
 				ch <- n
 			}
 			close(ch)
-			s.probeStream(ctx, ch, collect)
+			s.probeStream(ctx, ch, quick, collect)
 		}
 	}
 
 	mu.Lock()
-	snapshot := make([]*probe.Result, len(results))
-	copy(snapshot, results)
+	snapshot := make([]*probe.Result, 0, len(results))
+	for _, r := range results {
+		// Only addresses that answered at least once are results. Keeping the
+		// dead ones made "answered" and the copy buttons hold every scanned IP.
+		if anyOk(r) {
+			snapshot = append(snapshot, r)
+		}
+	}
 	mu.Unlock()
+
+	// Phase 2: deep checks on the fastest answering addresses, at low
+	// concurrency so the throughput numbers are real.
+	if deepCfg.Mode == probe.ModeHTTP && deepCfg.NeedsDeep() && ctx.Err() == nil {
+		s.deepTest(ctx, snapshot, deepCfg)
+	}
 
 	cands := make([]*score.Candidate, 0, len(snapshot))
 	for _, r := range snapshot {
-		cands = append(cands, score.Evaluate(r, s.opts.Criteria))
+		c := score.Evaluate(r, s.opts.Criteria)
+		if deepCfg.Mode == probe.ModeHTTP && deepCfg.NeedsDeep() && r.Deep == nil {
+			// Not verified by Phase 2 (outside the deep-test budget, or the
+			// scan was stopped first), so it cannot be recommended.
+			c.Healthy = false
+			c.Notes = append(c.Notes, "not deep-tested")
+		}
+		cands = append(cands, c)
 	}
 	score.Rank(cands)
 
 	// Long-test the top healthy candidates before TopN is applied. The 3 s
 	// idle hold in the regular probe cannot catch filters that reset a
-	// session after 10-15 s of real traffic — the failure mode where the
-	// scan reports "healthy" but live VPN use goes red minutes later. A
-	// long test on the top survivors closes that gap, at the cost of one
-	// extra LongTestDuration of work per candidate (run in parallel).
+	// session after 10-15 s of real traffic.
 	if s.opts.Probe.LongTest && s.opts.Probe.LongTestDuration > 0 && ctx.Err() == nil {
 		s.longTestTop(ctx, cands)
-		// Demote any candidate the long test ruled out, then re-rank so the
-		// survivors float to the top.
-		for _, c := range cands {
-			if !c.Healthy {
-				score.Rank(cands)
-				break
-			}
-		}
-	}
-
-	// TopN is the Phase 2 output: it must be filled only with candidates that
-	// passed every enabled requirement. Never use rejected/timed-out candidates
-	// as padding when fewer than TopN usable edges exist; a smaller clean list is
-	// more truthful than a Top 10 containing failed edges.
-	// Keep every candidate that answered before reputation and TopN touch the list.
-	answered := append([]*score.Candidate(nil), cands...)
-
-	// Reputation enrichment is best-effort and never fails the scan: a provider
-	// outage sets Report.ReputationError so the UI can say "not verified clean".
-	var repErr string
-	if s.opts.Reputation {
-		repErr = s.enrichReputation(ctx, healthyPool(cands, reputationPool))
-		// Strict mode can demote candidates here, so re-rank before TopN is cut.
 		score.Rank(cands)
 	}
 
+	// Reputation enrichment is best-effort and never fails the scan.
+	var repErr string
+	if s.opts.Reputation && ctx.Err() == nil {
+		pool := healthyPool(cands, reputationPool)
+		s.report(Progress{Phase: PhaseReputation, Total: int64(len(pool)), Hits: s.hits.Load()})
+		repErr = s.enrichReputation(ctx, pool)
+		score.Rank(cands)
+	}
+
+	// Answered is every address that answered (Phase 1), ranked.
+	answered := append([]*score.Candidate(nil), cands...)
+	// Candidates is the Phase 2 output: usable addresses only, capped at TopN.
 	cands = phase2Top(cands, s.opts.TopN)
 
 	s.report(Progress{Phase: PhaseDone, Tested: s.tested.Load(), Hits: s.hits.Load()})
@@ -327,9 +358,66 @@ func (s *Scanner) Run(ctx context.Context) (*Report, error) {
 	}, nil
 }
 
+// deepTest runs probe.Deep on up to DeepMax of the fastest results and stores
+// the outcome on each result.
+func (s *Scanner) deepTest(ctx context.Context, results []*probe.Result, cfg probe.Config) {
+	order := make([]*probe.Result, len(results))
+	copy(order, results)
+	sort.SliceStable(order, func(i, j int) bool { return bestLatency(order[i]) < bestLatency(order[j]) })
+	if len(order) > s.opts.DeepMax {
+		order = order[:s.opts.DeepMax]
+	}
+	total := int64(len(order))
+	var done atomic.Int64
+	s.report(Progress{Phase: PhaseDeep, Total: total, Hits: s.hits.Load()})
+
+	sem := make(chan struct{}, s.opts.DeepConcurrency)
+	var wg sync.WaitGroup
+	for _, r := range order {
+		if ctx.Err() != nil {
+			break
+		}
+		sem <- struct{}{}
+		wg.Add(1)
+		s.inFlight.Add(1)
+		go func(r *probe.Result) {
+			defer func() {
+				<-sem
+				s.inFlight.Add(-1)
+				wg.Done()
+			}()
+			c := cfg
+			c.Port = r.Port
+			att := probe.Deep(ctx, r.IP, c)
+			if ctx.Err() == nil {
+				r.Deep = &att
+			}
+			s.report(Progress{
+				Phase:    PhaseDeep,
+				Tested:   done.Add(1),
+				Total:    total,
+				Hits:     s.hits.Load(),
+				InFlight: s.inFlight.Load(),
+			})
+		}(r)
+	}
+	wg.Wait()
+}
+
+// bestLatency is the fastest successful sample of a result.
+func bestLatency(r *probe.Result) time.Duration {
+	best := time.Duration(1<<62 - 1)
+	for _, a := range r.Attempts {
+		if a.Ok() && a.Latency < best {
+			best = a.Latency
+		}
+	}
+	return best
+}
+
 // reputationPool caps how many of the best healthy candidates get a reputation
 // lookup. Each lookup is a request, so the pool is bounded.
-const reputationPool = 300
+const reputationPool = 60
 
 // healthyPool returns up to max of the best healthy candidates, preserving order.
 func healthyPool(cands []*score.Candidate, max int) []*score.Candidate {
@@ -365,7 +453,7 @@ func phase2Top(cands []*score.Candidate, topN int) []*score.Candidate {
 
 // probeStream probes every address arriving on src and returns those that
 // answered, for neighbour expansion.
-func (s *Scanner) probeStream(ctx context.Context, src <-chan net.IP, collect func(*probe.Result)) []net.IP {
+func (s *Scanner) probeStream(ctx context.Context, src <-chan net.IP, probeCfg probe.Config, collect func(*probe.Result)) []net.IP {
 	sem := make(chan struct{}, s.opts.Concurrency)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
@@ -393,7 +481,7 @@ func (s *Scanner) probeStream(ctx context.Context, src <-chan net.IP, collect fu
 					wg.Done()
 				}()
 
-				cfg := s.opts.Probe
+				cfg := probeCfg
 				cfg.Port = port
 
 				r := probe.Probe(ctx, ip, cfg)
@@ -527,7 +615,7 @@ func (s *Scanner) enrichReputation(ctx context.Context, cands []*score.Candidate
 		cand *score.Candidate
 		info *reputation.Info
 	}
-	sem := make(chan struct{}, 6) // at most 6 reputation lookups in flight
+	sem := make(chan struct{}, 3) // free providers rate-limit bursts
 	ch := make(chan result, len(cands))
 	var wg sync.WaitGroup
 	for _, c := range cands {
@@ -551,20 +639,19 @@ func (s *Scanner) enrichReputation(ctx context.Context, cands []*score.Candidate
 		if r.info != nil && r.info.Err != "" {
 			failed = true
 		}
-		// Strict / "require clean" mode disqualifies an address whose reputation
-		// was not conclusively clean (proxy/VPN/Tor or an unverified lookup).
-		if s.opts.Criteria.RequireClean && !reputationClean(r.info) {
+		// Strict mode disqualifies an address the provider flags as
+		// proxy/VPN/Tor. A lookup that failed (rate limit, outage) is only a
+		// note: rejecting on it made strict mode drop every good edge whenever
+		// the free provider throttled the burst.
+		if s.opts.Criteria.RequireClean && r.info != nil && r.info.Err == "" && r.info.Verdict == reputation.VerdictBad {
 			r.cand.Healthy = false
-			r.cand.Notes = append(r.cand.Notes, "reputation not clean (proxy/VPN/Tor or unverified)")
+			r.cand.Notes = append(r.cand.Notes, "reputation flagged (proxy/VPN/Tor)")
+		} else if r.info != nil && r.info.Err != "" {
+			r.cand.Notes = append(r.cand.Notes, "reputation unverified: "+r.info.Err)
 		}
 	}
 	if failed {
 		return "reputation provider unavailable — results not verified clean"
 	}
 	return ""
-}
-
-// reputationClean reports whether the lookup conclusively shows a clean address.
-func reputationClean(info *reputation.Info) bool {
-	return info != nil && info.Err == "" && info.Verdict == reputation.VerdictClean
 }

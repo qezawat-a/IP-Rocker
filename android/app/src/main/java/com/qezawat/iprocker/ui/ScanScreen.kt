@@ -1,6 +1,10 @@
 package com.qezawat.iprocker.ui
 
+import android.Manifest
 import android.content.ClipData
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.core.content.ContextCompat
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -106,6 +110,11 @@ fun ScanScreen(viewModel: ScanViewModel = viewModel()) {
 
     // Lets the user pick where to save the Phase 2 working list, mirroring the
     // TUI's export step rather than silently dumping into Downloads.
+    val notifPermission = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+        onResult = { },
+    )
+
     val exportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("text/plain"),
         onResult = { uri: Uri? ->
@@ -175,17 +184,32 @@ fun ScanScreen(viewModel: ScanViewModel = viewModel()) {
             item {
                 ControlCard(
                     state = state,
-                    onStart = viewModel::startScan,
-                    onStop = viewModel::stopScan,
-                    onCopyPhase1 = {
-                        val text = viewModel.exportText("phase1")
-                        if (text.isEmpty()) return@ControlCard
-                        copyToClipboard(context, text)
+                    onStart = {
+                        // Android 13+ hides the progress notification unless
+                        // allowed; the scan runs in the background either way.
+                        if (Build.VERSION.SDK_INT >= 33 &&
+                            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+                            PackageManager.PERMISSION_GRANTED
+                        ) {
+                            notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        }
+                        viewModel.startScan()
                     },
-                    onCopyWorking = {
-                        val text = viewModel.exportWorkingText()
-                        if (text.isEmpty()) return@ControlCard
+                    onStop = viewModel::stopScan,
+                    onCopy = {
+                        // Copy follows the Export content setting, which
+                        // defaults to usable addresses only.
+                        val mode = state.settings.exportMode
+                        val text = viewModel.exportText(mode)
+                        if (text.isEmpty()) {
+                            viewModel.updateMessage("No usable addresses to copy yet.")
+                            return@ControlCard
+                        }
                         copyToClipboard(context, text)
+                        val n = text.lines().count { it.isNotBlank() }
+                        viewModel.updateMessage(
+                            if (mode == "phase1") "Copied $n answered addresses" else "Copied $n usable addresses",
+                        )
                     },
                     onSaveWorking = {
                         // Open a file picker so the user chooses where to save,
@@ -194,7 +218,7 @@ fun ScanScreen(viewModel: ScanViewModel = viewModel()) {
                         exportLauncher.launch("working_ips.txt")
                     },
                     onShare = {
-                        val text = viewModel.exportText("phase1")
+                        val text = viewModel.exportText(state.settings.exportMode)
                         if (text.isEmpty()) return@ControlCard
                         shareText(context, text)
                     },
@@ -227,7 +251,7 @@ fun ScanScreen(viewModel: ScanViewModel = viewModel()) {
                         Text(
                             "No retained address passed every check. If you only need " +
                                 "fast answering edges, turn off Strict mode in Settings; " +
-                                "Strict mode requires WebSocket support.",
+                                "Strict also needs the idle hold, 200 KB/s download and a clean reputation.",
                             style = MaterialTheme.typography.bodySmall,
                             color = VerdictCaution,
                             modifier = Modifier.padding(horizontal = 4.dp),
@@ -278,8 +302,7 @@ private fun ControlCard(
     state: UiState,
     onStart: () -> Unit,
     onStop: () -> Unit,
-    onCopyPhase1: () -> Unit,
-    onCopyWorking: () -> Unit,
+    onCopy: () -> Unit,
     onSaveWorking: () -> Unit,
     onShare: () -> Unit,
 ) {
@@ -293,6 +316,8 @@ private fun ControlCard(
                 val report = state.report
                 Text(
                     text = when {
+                        state.scanning && state.phase.startsWith("phase 2") ->
+                            "${state.tested} of ${state.total} deep-tested · ${state.hits} answered"
                         state.scanning -> "${state.tested} probed · ${state.hits} answered"
                         report != null ->
                             "${report.tested} probed · ${report.cleanCount} usable"
@@ -303,27 +328,19 @@ private fun ControlCard(
                 )
             }
 
-            // Phase 1 copies every address that answered; Phase 2 copies only the
-            // working ones and also offers to save them as working_ips.txt.
-            // Show copy button whenever there are results — from the final report
-            // or from live hits that streamed in during probing.  A scan that
-            // timed out during probing still has usable Phase 1 data.
-            if (state.report?.candidates?.isNotEmpty() == true || state.liveHits.isNotEmpty()) {
+            // Copy, Save and Share all hand over the usable (Phase 2)
+            // addresses by default. They used to copy every scanned address.
+            val finalReport = state.report
+            val usable = finalReport?.cleanCount ?: state.liveHits.count { it.healthy }
+            if (usable > 0 || (state.settings.exportMode == "phase1" && state.liveHits.isNotEmpty())) {
                 IconButton(
-                    onClick = onCopyPhase1,
-                    modifier = Modifier.semantics { contentDescription = "Copy all answered endpoints" },
+                    onClick = onCopy,
+                    modifier = Modifier.semantics { contentDescription = "Copy usable endpoints" },
                 ) {
-                    Icon(Icons.Default.ContentCopy, contentDescription = null, tint = TextSecondary)
+                    Icon(Icons.Default.ContentCopy, contentDescription = null, tint = RockerAccent)
                 }
             }
-            if (state.report?.cleanCount?.let { it > 0 } == true ||
-                (state.report != null && state.liveHits.any { it.healthy })) {
-                IconButton(
-                    onClick = onCopyWorking,
-                    modifier = Modifier.semantics { contentDescription = "Copy working endpoints" },
-                ) {
-                    Icon(Icons.Default.CheckCircle, contentDescription = null, tint = RockerAccent)
-                }
+            if (finalReport != null && finalReport.cleanCount > 0) {
                 IconButton(
                     onClick = onSaveWorking,
                     modifier = Modifier.semantics { contentDescription = "Save working_ips.txt" },

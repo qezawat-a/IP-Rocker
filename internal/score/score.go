@@ -169,7 +169,14 @@ func Evaluate(r *probe.Result, c Criteria) *Candidate {
 		cand.Healthy = false
 		cand.Notes = append(cand.Notes, "connection reset during idle hold")
 	}
-	if c.RequireWebSocket && !stats.wsOk {
+	if stats.deepErr != "" {
+		cand.Healthy = false
+		cand.Notes = append(cand.Notes, stats.deepErr)
+	}
+	// Only enforce WebSocket when an upgrade was actually tried. Without a
+	// WebSocket path nothing is tested, and requiring it anyway made strict
+	// mode reject every single address.
+	if c.RequireWebSocket && stats.wsTested && !stats.wsOk {
 		cand.Healthy = false
 		cand.Notes = append(cand.Notes, "WebSocket upgrade unavailable")
 	}
@@ -255,8 +262,11 @@ type stats struct {
 	held             bool
 	holdTested       bool
 	wsOk             bool
-	lastErr          string
-	notes            []string
+	wsTested         bool
+	// deepErr is the fatal error from the Phase 2 deep checks, if any.
+	deepErr string
+	lastErr string
+	notes   []string
 	// downloadEndpointUnavailable is true when a download was attempted but the
 	// speed-test endpoint refused the request (HTTP 4xx/5xx, timeout, no route)
 	// rather than the transfer being truncated mid-stream. This distinguishes
@@ -275,6 +285,9 @@ func summarise(r *probe.Result) stats {
 	var sum time.Duration
 	var lats []time.Duration
 	for _, a := range r.Attempts {
+		if a.WSTested {
+			s.wsTested = true
+		}
 		if a.Err != "" {
 			s.lastErr = a.Err
 		}
@@ -331,6 +344,10 @@ func summarise(r *probe.Result) stats {
 		}
 	}
 
+	if d := r.Deep; d != nil {
+		foldDeep(&s, d)
+	}
+
 	s.loss = float64(len(r.Attempts)-s.successes) / float64(len(r.Attempts)) * 100
 	if s.successes == 0 {
 		return s
@@ -347,6 +364,41 @@ func summarise(r *probe.Result) stats {
 		s.jitter = time.Duration(math.Sqrt(variance / float64(len(lats))))
 	}
 	return s
+}
+
+// foldDeep merges the Phase 2 deep checks into the stats without counting
+// them as latency samples.
+func foldDeep(s *stats, d *probe.Attempt) {
+	if d.Note != "" {
+		s.notes = append(s.notes, d.Note)
+		if strings.Contains(d.Note, "download skipped") {
+			s.downloadEndpointUnavailable = true
+		}
+	}
+	if d.Err != "" {
+		s.deepErr = d.Err
+	}
+	if d.HoldTested {
+		s.holdTested = true
+		// The deep hold is the authoritative one.
+		s.held = d.HeldOpen
+	}
+	if d.WSTested {
+		s.wsTested = true
+		s.wsOk = s.wsOk || d.WSOk
+	}
+	if d.DownloadTested {
+		s.downloadTested = true
+	}
+	if d.DownloadBps > s.downloadBps {
+		s.downloadBps = d.DownloadBps
+	}
+	if d.UploadTested {
+		s.uploadTested = true
+	}
+	if d.UploadBps > s.uploadBps {
+		s.uploadBps = d.UploadBps
+	}
 }
 
 // stabilityScore blends loss, jitter and the hold and WebSocket outcomes.
