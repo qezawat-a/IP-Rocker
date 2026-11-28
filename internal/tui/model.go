@@ -496,7 +496,8 @@ func (m Model) startScan() (tea.Model, tea.Cmd) {
 		Probe:       probeCfg,
 		Criteria:    m.set.criteria(),
 		Ranges: cfranges.Options{
-			IPv4:       true,
+			IPv4:       m.set.ipv4(),
+			IPv6:       m.set.ipv6(),
 			SkipDirty:  true,
 			ExtraCIDRs: extraCIDRs,
 			OnlyExtra:  m.set.rangesIdx == 2,

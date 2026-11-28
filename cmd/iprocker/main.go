@@ -62,6 +62,7 @@ func main() {
 		uuid        = flag.String("uuid", "", "vless/vmess uuid used by clash/singbox/base64 exports (placeholder if empty)")
 		ui          = flag.Bool("ui", false, "force the interactive terminal interface")
 		noUI        = flag.Bool("no-ui", false, "force the plain flag-driven scan even on a terminal")
+		family      = flag.String("family", "4", "address family: 4, 46 (IPv4 + IPv6) or 6")
 	)
 	flag.Parse()
 
@@ -107,6 +108,18 @@ func main() {
 	extraCIDRs, err := cfranges.ParseCustomList(*extra)
 	if err != nil {
 		fail(err)
+	}
+
+	var useV4, useV6 bool
+	switch *family {
+	case "4":
+		useV4 = true
+	case "46", "64":
+		useV4, useV6 = true, true
+	case "6":
+		useV6 = true
+	default:
+		fail(fmt.Errorf("-family must be 4, 46 or 6, not %q", *family))
 	}
 
 	// If the user supplied a positional file path, load IPs/CIDRs from it.
@@ -179,7 +192,8 @@ func main() {
 		},
 		Criteria: crit,
 		Ranges: cfranges.Options{
-			IPv4:       true,
+			IPv4:       useV4,
+			IPv6:       useV6,
 			ExtraCIDRs: extraCIDRs,
 			OnlyExtra:  *only,
 			SkipDirty:  true,
