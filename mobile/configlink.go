@@ -227,10 +227,6 @@ func firstNonEmpty(vals ...string) string {
 	return ""
 }
 
-func parseIP(s string) net.IP {
-	return net.ParseIP(strings.TrimSpace(s))
-}
-
 // ParseConfigLinkJSON is the gomobile-friendly wrapper: it returns the parsed
 // settings as JSON so Kotlin can display what was detected.
 func ParseConfigLinkJSON(raw string) (string, error) {

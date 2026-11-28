@@ -655,8 +655,3 @@ func (s *Scanner) enrichReputation(ctx context.Context, cands []*score.Candidate
 	}
 	return ""
 }
-
-// reputationClean reports whether the lookup conclusively shows a clean address.
-func reputationClean(info *reputation.Info) bool {
-	return info != nil && info.Err == "" && info.Verdict == reputation.VerdictClean
-}

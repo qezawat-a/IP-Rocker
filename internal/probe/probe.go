@@ -778,7 +778,7 @@ func readWithTimeout(ctx context.Context, conn net.Conn, max int64) (int64, erro
 			if ctx.Err() != nil {
 				break
 			}
-			conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+			_ = conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
 			r, err := conn.Read(buf)
 			if r > 0 {
 				n += int64(r)
@@ -832,7 +832,7 @@ func warmSpeedConnection(ctx context.Context, client *http.Client, scheme string
 	if err != nil {
 		return
 	}
-	io.Copy(io.Discard, io.LimitReader(resp.Body, 8<<10))
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 8<<10))
 	resp.Body.Close()
 }
 
@@ -904,7 +904,7 @@ func measureUpload(ctx context.Context, client *http.Client, scheme, host string
 	if err != nil {
 		return 0, errors.New(cleanErr(err))
 	}
-	io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 	resp.Body.Close()
 	elapsed := time.Since(start)
 

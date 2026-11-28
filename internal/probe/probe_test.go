@@ -39,14 +39,14 @@ func newEdge(t *testing.T, opts edgeOptions) (*httptest.Server, net.IP, int) {
 	mux.HandleFunc("/cdn-cgi/trace", func(w http.ResponseWriter, r *http.Request) {
 		if opts.traceStatus != 0 && opts.traceStatus != 200 {
 			w.WriteHeader(opts.traceStatus)
-			w.Write([]byte("error"))
+			_, _ = w.Write([]byte("error"))
 			return
 		}
 		body := opts.traceBody
 		if body == "" {
 			body = "fl=123abc\nh=test\nip=203.0.113.7\ncolo=FRA\nloc=DE\ntls=TLSv1.3\n"
 		}
-		w.Write([]byte(body))
+		_, _ = w.Write([]byte(body))
 	})
 	mux.HandleFunc("/__down", func(w http.ResponseWriter, r *http.Request) {
 		if opts.captureHost != nil {
@@ -67,7 +67,7 @@ func newEdge(t *testing.T, opts edgeOptions) (*httptest.Server, net.IP, int) {
 		if opts.downloadShort {
 			want = want / 10
 		}
-		w.Write(make([]byte, want))
+		_, _ = w.Write(make([]byte, want))
 	})
 	mux.HandleFunc("/__up", func(w http.ResponseWriter, r *http.Request) {
 		io := make([]byte, 4096)
@@ -93,7 +93,7 @@ func newEdge(t *testing.T, opts edgeOptions) (*httptest.Server, net.IP, int) {
 			return
 		}
 		defer conn.Close()
-		buf.WriteString("HTTP/1.1 101 Switching Protocols\r\n" +
+		_, _ = buf.WriteString("HTTP/1.1 101 Switching Protocols\r\n" +
 			"Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
 		buf.Flush()
 		time.Sleep(100 * time.Millisecond)

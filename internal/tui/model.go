@@ -1065,13 +1065,6 @@ func speedStr(kbps float64) string {
 
 // shortVerdict is a single glyph, for the narrow results table where the word
 // would not fit beside the address.
-func shortVerdict(c *score.Candidate) string {
-	if !c.Healthy {
-		return styBad.Render("x")
-	}
-	return styGood.Render("ok")
-}
-
 func yesNo(b bool) string {
 	if b {
 		return styGood.Render("yes")

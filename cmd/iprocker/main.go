@@ -96,9 +96,10 @@ func main() {
 		crit.MinDownloadKBps = *minSpeed
 	}
 
-	ports, err := netports.Parse(*portsList, *port)
-	if err != nil {
-		fail(err)
+	// Validate -ports early; the final list is parsed again below, after a
+	// config link may have pinned the port.
+	if _, perr := netports.Parse(*portsList, *port); perr != nil {
+		fail(perr)
 	}
 
 	// -cidr takes IPs as well as CIDRs; a bare IP becomes a /32, so a pasted
@@ -151,7 +152,7 @@ func main() {
 	}
 
 	// Reparse after -config because a config link may pin a different port.
-	ports, err = netports.Parse(*portsList, *port)
+	ports, err := netports.Parse(*portsList, *port)
 	if err != nil {
 		fail(err)
 	}
