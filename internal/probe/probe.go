@@ -81,6 +81,15 @@ var rotatingSNI = []string{
 // stays pinned to the candidate edge IP — only the HTTP authority changes.
 const speedTestHost = "speed.cloudflare.com"
 
+// fallbackHost and fallbackPath name a large static file on Cloudflare's own
+// CDN. speed.cloudflare.com is filtered on some networks (by SNI), which made
+// every edge fail its download test; cdnjs is rarely filtered because ordinary
+// websites depend on it, so it is the second source for the throughput sample.
+const (
+	fallbackHost = "cdnjs.cloudflare.com"
+	fallbackPath = "/ajax/libs/three.js/r128/three.min.js" // ~600 KB
+)
+
 // Config describes one probe session.
 type Config struct {
 	Port    int
@@ -496,6 +505,14 @@ func deepChecks(ctx context.Context, ip net.IP, sni, host, scheme string, cfg Co
 	if cfg.DownloadBytes > 0 {
 		att.DownloadTested = true
 		bps, err := measureDownload(ctx, speedClient, scheme, speedTestHost, cfg)
+		if err != nil && !strings.Contains(err.Error(), "truncated") {
+			// speed.cloudflare.com refused or was unreachable through this
+			// edge; try the CDN file before blaming the edge.
+			if fb, ferr := fallbackDownload(ctx, ip, scheme, cfg); ferr == nil {
+				bps, err = fb, nil
+				att.addNote("download measured via " + fallbackHost)
+			}
+		}
 		if err != nil {
 			// A truncated transfer means the path permitted the request but
 			// cannot sustain data — the exact middlebox signature a latency-only
@@ -880,6 +897,44 @@ func measureDownload(ctx context.Context, client *http.Client, scheme, host stri
 	}
 	if elapsed <= 0 {
 		return 0, errors.New("zero elapsed time")
+	}
+	return float64(n) / elapsed.Seconds(), nil
+}
+
+// fallbackDownload times the fallback CDN file through the pinned edge with
+// its own SNI, since the speed-test SNI is what some networks filter.
+func fallbackDownload(ctx context.Context, ip net.IP, scheme string, cfg Config) (float64, error) {
+	tr := pinnedTransport(ip, cfg.Port, fallbackHost, cfg.InsecureSkipVerify, cfg.Timeout)
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Transport: tr, Timeout: cfg.Timeout * 3}
+	reqCtx, cancel := context.WithTimeout(ctx, cfg.Timeout*3)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet,
+		fmt.Sprintf("%s://%s%s", scheme, fallbackHost, fallbackPath), nil)
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("User-Agent", browserUA)
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, errors.New(cleanErr(err))
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 0, fmt.Errorf("HTTP %d from %s", resp.StatusCode, fallbackHost)
+	}
+	limit := cfg.DownloadBytes
+	if limit <= 0 || limit > 4<<20 {
+		limit = 4 << 20
+	}
+	start := time.Now()
+	n, err := io.Copy(io.Discard, io.LimitReader(resp.Body, limit))
+	elapsed := time.Since(start)
+	if n < 64<<10 || elapsed <= 0 {
+		if err != nil {
+			return 0, errors.New(cleanErr(err))
+		}
+		return 0, fmt.Errorf("only %d bytes from %s", n, fallbackHost)
 	}
 	return float64(n) / elapsed.Seconds(), nil
 }
