@@ -131,7 +131,7 @@ func (o Options) WithDefaults() Options {
 		o.DeepMax = 120
 	}
 	if o.DeepConcurrency <= 0 {
-		o.DeepConcurrency = 4
+		o.DeepConcurrency = 8
 	}
 	// The address family is chosen by the caller (Ranges.IPv4 / Ranges.IPv6).
 	if !o.Ranges.IPv4 && !o.Ranges.IPv6 {
@@ -316,9 +316,13 @@ func (s *Scanner) Run(ctx context.Context) (*Report, error) {
 		c := score.Evaluate(r, s.opts.Criteria)
 		if deepCfg.Mode == probe.ModeHTTP && deepCfg.NeedsDeep() && r.Deep == nil {
 			// Not verified by Phase 2 (outside the deep-test budget, or the
-			// scan was stopped first), so it cannot be recommended.
-			c.Healthy = false
+			// scan was stopped first). Strict mode only recommends verified
+			// addresses; otherwise an answering edge stays usable and simply
+			// ranks below the measured ones.
 			c.Notes = append(c.Notes, "not deep-tested")
+			if crit := s.opts.Criteria; crit.RequireHold || crit.RequireWebSocket || crit.MinDownloadKBps > 0 {
+				c.Healthy = false
+			}
 		}
 		cands = append(cands, c)
 	}
@@ -371,6 +375,12 @@ func (s *Scanner) deepTest(ctx context.Context, results []*probe.Result, cfg pro
 	var done atomic.Int64
 	s.report(Progress{Phase: PhaseDeep, Total: total, Hits: s.hits.Load()})
 
+	// When the download test fails on every early edge, the speed-test hosts
+	// are unreachable on this network (filtered), not the edges broken. Stop
+	// spending time on it and stop rejecting edges for it.
+	var dlOK, dlFail atomic.Int64
+	speedBlocked := func() bool { return dlOK.Load() == 0 && dlFail.Load() >= deepSpeedProbe }
+
 	sem := make(chan struct{}, s.opts.DeepConcurrency)
 	var wg sync.WaitGroup
 	for _, r := range order {
@@ -388,7 +398,17 @@ func (s *Scanner) deepTest(ctx context.Context, results []*probe.Result, cfg pro
 			}()
 			c := cfg
 			c.Port = r.Port
+			if speedBlocked() {
+				c.DownloadBytes = 0
+			}
 			att := probe.Deep(ctx, r.IP, c)
+			if att.DownloadTested {
+				if att.DownloadBps > 0 {
+					dlOK.Add(1)
+				} else {
+					dlFail.Add(1)
+				}
+			}
 			if ctx.Err() == nil {
 				r.Deep = &att
 			}
@@ -402,7 +422,31 @@ func (s *Scanner) deepTest(ctx context.Context, results []*probe.Result, cfg pro
 		}(r)
 	}
 	wg.Wait()
+
+	if dlOK.Load() == 0 && dlFail.Load() > 0 {
+		const note = "download skipped: speed test unreachable on this network"
+		for _, r := range order {
+			d := r.Deep
+			if d == nil {
+				continue
+			}
+			if strings.HasPrefix(d.Err, "download") {
+				d.Err = ""
+			}
+			d.DownloadTested = false
+			if d.Note == "" {
+				d.Note = note
+			} else {
+				d.Note = note + "; " + d.Note
+			}
+		}
+		s.report(Progress{Message: "Speed test hosts are unreachable on this network, so download speed was not measured."})
+	}
 }
+
+// deepSpeedProbe is how many deep tests must fail their download, with none
+// succeeding, before the download test is treated as blocked network-wide.
+const deepSpeedProbe = 8
 
 // bestLatency is the fastest successful sample of a result.
 func bestLatency(r *probe.Result) time.Duration {

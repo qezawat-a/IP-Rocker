@@ -25,6 +25,7 @@ const (
 	rowUpload
 	rowStrict
 	rowTopN
+	rowFamily
 	rowRanges
 	rowRangesList
 )
@@ -78,6 +79,8 @@ var (
 	// Ranges scope: 0 = built-in Cloudflare ranges, 1 = built-in plus the
 	// pasted list, 2 = the pasted list alone.
 	rangesPills = pills("Full CF ranges", "Add custom", "Only custom")
+	// Address family: 0 = IPv4, 1 = IPv4 + IPv6, 2 = IPv6 only.
+	familyPills = pills("IPv4", "IPv4 + IPv6", "IPv6 only")
 )
 
 // settings is the setup page's state: an index per row plus any custom entry.
@@ -96,6 +99,7 @@ type settings struct {
 	upIdx       int
 	strictIdx   int // 0 = off
 	topIdx      int
+	familyIdx   int
 	// rangesIdx picks the scan scope; rangesText is the pasted IP/CIDR list.
 	rangesIdx  int
 	rangesText string
@@ -173,6 +177,9 @@ func (s settings) uploadBytes() int64 { return uploadValues[s.upIdx] }
 
 func (s settings) strict() bool { return s.strictIdx == 1 }
 
+func (s settings) ipv4() bool { return s.familyIdx != 2 }
+func (s settings) ipv6() bool { return s.familyIdx != 0 }
+
 func (s settings) topN() int { return topValues[s.topIdx] }
 
 // ranges returns the validated custom ranges, or nil when none are set.
@@ -212,7 +219,7 @@ func (s settings) rows() []setupRow {
 	if s.downloadBytes() > 0 {
 		out = append(out, rowMinSpeed)
 	}
-	out = append(out, rowUpload, rowStrict, rowTopN, rowRanges)
+	out = append(out, rowUpload, rowStrict, rowTopN, rowFamily, rowRanges)
 	if s.rangesIdx != 0 {
 		out = append(out, rowRangesList)
 	}
@@ -241,6 +248,8 @@ func (s settings) pillsFor(r setupRow) ([]pill, int) {
 		return offOnPills, s.strictIdx
 	case rowTopN:
 		return topPills, s.topIdx
+	case rowFamily:
+		return familyPills, s.familyIdx
 	case rowRanges:
 		return rangesPills, s.rangesIdx
 	case rowRangesList:
@@ -271,6 +280,8 @@ func (s *settings) setIdx(r setupRow, i int) {
 		s.strictIdx = i
 	case rowTopN:
 		s.topIdx = i
+	case rowFamily:
+		s.familyIdx = i
 	case rowRanges:
 		s.rangesIdx = i
 	case rowRangesList:
@@ -302,6 +313,8 @@ func rowLabel(r setupRow) string {
 		return "Strict"
 	case rowTopN:
 		return "Show top"
+	case rowFamily:
+		return "IP family"
 	case rowRanges:
 		return "Ranges"
 	case rowRangesList:
@@ -365,6 +378,15 @@ func (s settings) hintFor(r setupRow) string {
 		return "clean, stable, fast and WebSocket-capable only; far fewer results"
 	case rowTopN:
 		return "how many rows the result table prints"
+	case rowFamily:
+		switch s.familyIdx {
+		case 1:
+			return "half the addresses are Cloudflare IPv6 edges; needs IPv6 on your network"
+		case 2:
+			return "Cloudflare IPv6 edges only; needs IPv6 on your network"
+		default:
+			return "Cloudflare IPv4 edges"
+		}
 	case rowRanges:
 		switch s.rangesIdx {
 		case 1:
