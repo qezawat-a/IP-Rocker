@@ -104,3 +104,15 @@ func TestExportTextPhase2Working(t *testing.T) {
 		t.Fatalf("topN=1 expected 1 line, got %d", strings.Count(top1, "\n")+1)
 	}
 }
+
+func TestDeepMaxFollowsTopN(t *testing.T) {
+	if got := (Options{TopN: 25}).WithDefaults().DeepMax; got != 25 {
+		t.Fatalf("DeepMax with TopN 25 = %d, want 25", got)
+	}
+	if got := (Options{}).WithDefaults().DeepMax; got != 120 {
+		t.Fatalf("default DeepMax = %d, want 120", got)
+	}
+	if got := (Options{TopN: 500}).WithDefaults().DeepMax; got != 120 {
+		t.Fatalf("DeepMax with TopN 500 = %d, want 120", got)
+	}
+}
