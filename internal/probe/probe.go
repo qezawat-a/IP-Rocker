@@ -330,7 +330,7 @@ func probeTCP(ctx context.Context, ip net.IP, cfg Config) Attempt {
 	if err != nil {
 		return Attempt{Err: cleanErr(err)}
 	}
-	lat := time.Since(start)
+	lat := latencySample(time.Since(start))
 	conn.Close()
 	return Attempt{Latency: lat}
 }
@@ -352,7 +352,7 @@ func probeTLS(ctx context.Context, ip net.IP, sni string, cfg Config) Attempt {
 	if err != nil {
 		return Attempt{Err: cleanErr(err)}
 	}
-	lat := time.Since(start)
+	lat := latencySample(time.Since(start))
 	conn.Close()
 	return Attempt{Latency: lat, TLSOk: true}
 }
@@ -427,7 +427,7 @@ func probeHTTP(ctx context.Context, ip net.IP, sni string, cfg Config) Attempt {
 	if err != nil {
 		return Attempt{Err: cleanErr(err)}
 	}
-	lat := time.Since(start)
+	lat := latencySample(time.Since(start))
 
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
 	resp.Body.Close()
@@ -1035,6 +1035,16 @@ func websocketCheck(ctx context.Context, ip net.IP, sni, host string, cfg Config
 // error dropped valid samples; flooring it keeps the measurement and only
 // caps the reported speed for transfers too short to time precisely.
 const minSampleDuration = time.Millisecond
+
+// latencySample keeps a successful latency reading above zero. A connect to a
+// local or LAN address can finish inside one tick of Windows' coarse clock and
+// read as 0, which Attempt.Ok would then mistake for a failed attempt.
+func latencySample(d time.Duration) time.Duration {
+	if d <= 0 {
+		return time.Microsecond
+	}
+	return d
+}
 
 func sampleDuration(d time.Duration) time.Duration {
 	if d < minSampleDuration {

@@ -393,3 +393,13 @@ func TestSampleDurationFloorsZero(t *testing.T) {
 		t.Errorf("sampleDuration(2s) = %v, want 2s", got)
 	}
 }
+
+// A successful connect timed at zero on a coarse clock must still count as Ok.
+func TestLatencySampleNeverZero(t *testing.T) {
+	if got := latencySample(0); got <= 0 {
+		t.Errorf("latencySample(0) = %v, want > 0", got)
+	}
+	if got := latencySample(5 * time.Millisecond); got != 5*time.Millisecond {
+		t.Errorf("latencySample(5ms) = %v, want 5ms", got)
+	}
+}
