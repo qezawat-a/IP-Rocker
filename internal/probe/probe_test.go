@@ -379,3 +379,27 @@ func TestDownloadEndpointErrorIsNonFatal(t *testing.T) {
 }
 
 var _ = tls.VersionTLS12
+
+// A transfer that finishes inside one tick of a coarse clock (Windows) reads
+// as zero elapsed; it must still produce a sample instead of being dropped.
+func TestSampleDurationFloorsZero(t *testing.T) {
+	if got := sampleDuration(0); got != minSampleDuration {
+		t.Errorf("sampleDuration(0) = %v, want %v", got, minSampleDuration)
+	}
+	if got := sampleDuration(-time.Second); got != minSampleDuration {
+		t.Errorf("sampleDuration(-1s) = %v, want %v", got, minSampleDuration)
+	}
+	if got := sampleDuration(2 * time.Second); got != 2*time.Second {
+		t.Errorf("sampleDuration(2s) = %v, want 2s", got)
+	}
+}
+
+// A successful connect timed at zero on a coarse clock must still count as Ok.
+func TestLatencySampleNeverZero(t *testing.T) {
+	if got := latencySample(0); got <= 0 {
+		t.Errorf("latencySample(0) = %v, want > 0", got)
+	}
+	if got := latencySample(5 * time.Millisecond); got != 5*time.Millisecond {
+		t.Errorf("latencySample(5ms) = %v, want 5ms", got)
+	}
+}

@@ -330,7 +330,7 @@ func probeTCP(ctx context.Context, ip net.IP, cfg Config) Attempt {
 	if err != nil {
 		return Attempt{Err: cleanErr(err)}
 	}
-	lat := time.Since(start)
+	lat := latencySample(time.Since(start))
 	conn.Close()
 	return Attempt{Latency: lat}
 }
@@ -352,7 +352,7 @@ func probeTLS(ctx context.Context, ip net.IP, sni string, cfg Config) Attempt {
 	if err != nil {
 		return Attempt{Err: cleanErr(err)}
 	}
-	lat := time.Since(start)
+	lat := latencySample(time.Since(start))
 	conn.Close()
 	return Attempt{Latency: lat, TLSOk: true}
 }
@@ -427,7 +427,7 @@ func probeHTTP(ctx context.Context, ip net.IP, sni string, cfg Config) Attempt {
 	if err != nil {
 		return Attempt{Err: cleanErr(err)}
 	}
-	lat := time.Since(start)
+	lat := latencySample(time.Since(start))
 
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
 	resp.Body.Close()
@@ -880,12 +880,12 @@ func measureDownload(ctx context.Context, client *http.Client, scheme, host stri
 	// measured by Phase 1, not throughput.
 	start := time.Now()
 	n, err := io.Copy(io.Discard, io.LimitReader(resp.Body, cfg.DownloadBytes*2))
-	elapsed := time.Since(start)
+	elapsed := sampleDuration(time.Since(start))
 	if err != nil {
 		// A slow path (long IPv6 routes, busy mobile links) can run out of
 		// time mid-transfer. Data was flowing, so measure what arrived
 		// instead of failing an edge that works, just slowly.
-		if n >= 64<<10 && elapsed > 0 {
+		if n >= 64<<10 {
 			return float64(n) / elapsed.Seconds(), nil
 		}
 		return 0, errors.New(cleanErr(err))
@@ -894,9 +894,6 @@ func measureDownload(ctx context.Context, client *http.Client, scheme, host stri
 	// the initial request succeeded.
 	if n < cfg.DownloadBytes/2 {
 		return 0, fmt.Errorf("transfer truncated at %d of %d bytes", n, cfg.DownloadBytes)
-	}
-	if elapsed <= 0 {
-		return 0, errors.New("zero elapsed time")
 	}
 	return float64(n) / elapsed.Seconds(), nil
 }
@@ -929,8 +926,8 @@ func fallbackDownload(ctx context.Context, ip net.IP, scheme string, cfg Config)
 	}
 	start := time.Now()
 	n, err := io.Copy(io.Discard, io.LimitReader(resp.Body, limit))
-	elapsed := time.Since(start)
-	if n < 64<<10 || elapsed <= 0 {
+	elapsed := sampleDuration(time.Since(start))
+	if n < 64<<10 {
 		if err != nil {
 			return 0, errors.New(cleanErr(err))
 		}
@@ -967,13 +964,10 @@ func measureUpload(ctx context.Context, client *http.Client, scheme, host string
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 	resp.Body.Close()
-	elapsed := time.Since(start)
+	elapsed := sampleDuration(time.Since(start))
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
 		return 0, fmt.Errorf("HTTP %d from upload endpoint", resp.StatusCode)
-	}
-	if elapsed <= 0 {
-		return 0, errors.New("zero elapsed time")
 	}
 	return float64(cfg.UploadBytes) / elapsed.Seconds(), nil
 }
@@ -1035,6 +1029,30 @@ func websocketCheck(ctx context.Context, ip net.IP, sni, host string, cfg Config
 
 // cleanErr shortens Go's verbose network errors into something a phone screen
 // can display without hiding the actual cause.
+// minSampleDuration is the shortest duration a throughput sample is divided
+// by. Windows' monotonic clock can advance in coarse ticks, so a fast transfer
+// (a local test server, a LAN edge) may read as 0 elapsed. Treating that as an
+// error dropped valid samples; flooring it keeps the measurement and only
+// caps the reported speed for transfers too short to time precisely.
+const minSampleDuration = time.Millisecond
+
+// latencySample keeps a successful latency reading above zero. A connect to a
+// local or LAN address can finish inside one tick of Windows' coarse clock and
+// read as 0, which Attempt.Ok would then mistake for a failed attempt.
+func latencySample(d time.Duration) time.Duration {
+	if d <= 0 {
+		return time.Microsecond
+	}
+	return d
+}
+
+func sampleDuration(d time.Duration) time.Duration {
+	if d < minSampleDuration {
+		return minSampleDuration
+	}
+	return d
+}
+
 func cleanErr(err error) string {
 	if err == nil {
 		return ""

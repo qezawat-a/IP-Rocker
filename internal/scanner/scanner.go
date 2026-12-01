@@ -75,7 +75,8 @@ type Options struct {
 	NeighborMax    int
 
 	// DeepMax caps how many answering addresses get the Phase 2 deep checks
-	// (idle hold, download, upload, WebSocket), fastest first. DeepConcurrency
+	// (idle hold, download, upload, WebSocket), fastest first. When TopN > 0
+	// it is lowered to TopN. DeepConcurrency
 	// is how many run at once; it is kept low on purpose so throughput is not
 	// split across dozens of parallel transfers.
 	DeepMax         int
@@ -129,6 +130,11 @@ func (o Options) WithDefaults() Options {
 	}
 	if o.DeepMax <= 0 {
 		o.DeepMax = 120
+	}
+	// With a TopN set, only the TopN fastest answering addresses get the
+	// Phase 2 deep checks; the rest are not worth the time.
+	if o.TopN > 0 && o.DeepMax > o.TopN {
+		o.DeepMax = o.TopN
 	}
 	if o.DeepConcurrency <= 0 {
 		o.DeepConcurrency = 8
@@ -320,7 +326,8 @@ func (s *Scanner) Run(ctx context.Context) (*Report, error) {
 			// addresses; otherwise an answering edge stays usable and simply
 			// ranks below the measured ones.
 			c.Notes = append(c.Notes, "not deep-tested")
-			if crit := s.opts.Criteria; crit.RequireHold || crit.RequireWebSocket || crit.MinDownloadKBps > 0 {
+			// With TopN set, the picks are exactly the deep-tested ones.
+			if crit := s.opts.Criteria; s.opts.TopN > 0 || crit.RequireHold || crit.RequireWebSocket || crit.MinDownloadKBps > 0 {
 				c.Healthy = false
 			}
 		}
