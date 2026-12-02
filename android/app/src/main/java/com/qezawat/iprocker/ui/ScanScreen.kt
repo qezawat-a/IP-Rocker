@@ -276,7 +276,7 @@ fun ScanScreen(viewModel: ScanViewModel = viewModel()) {
             }
 
             if (results.isEmpty() && !state.scanning) {
-                item { EmptyState(state.report == null) }
+                item { EmptyState(neverRun = state.report == null && state.tested == 0, outcome = state.lastOutcome) }
             }
 
             item { Spacer(Modifier.height(24.dp)) }
@@ -309,7 +309,13 @@ private fun ControlCard(
     RockerCard {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                SectionLabel(if (state.scanning) state.phase else "ready")
+                SectionLabel(
+                    when {
+                        state.scanning -> state.phase
+                        state.report == null && state.tested > 0 -> if (state.phase == "stopped") "stopped" else "failed"
+                        else -> "ready"
+                    },
+                )
                 Spacer(Modifier.height(4.dp))
                 // Snapshot the delegated property so the when branch can use it
                 // without a smart-cast, which delegated properties forbid.
@@ -320,7 +326,10 @@ private fun ControlCard(
                             "${state.tested} of ${state.total} deep-tested · ${state.hits} answered"
                         state.scanning -> "${state.tested} probed · ${state.hits} answered"
                         report != null ->
-                            "${report.tested} probed · ${report.cleanCount} usable"
+                            "${report.tested} probed · ${report.hits} answered · ${report.cleanCount} usable"
+                        // A stopped or failed scan keeps its counts instead of
+                        // falling back to the queue size as if it never ran.
+                        state.tested > 0 -> "${state.tested} probed · ${state.hits} answered"
                         else -> "${state.settings.count} addresses queued"
                     },
                     style = MaterialTheme.typography.bodyMedium,
@@ -442,7 +451,7 @@ private fun FilterRow(
 }
 
 @Composable
-private fun EmptyState(neverRun: Boolean) {
+private fun EmptyState(neverRun: Boolean, outcome: String?) {
     RockerCard {
         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -457,7 +466,7 @@ private fun EmptyState(neverRun: Boolean) {
                         "Paste your config link in settings for results that match " +
                             "your own front, then start the scan."
                     } else {
-                        "Try a larger address count, or switch off Strict mode in settings."
+                        outcome ?: "Try a larger address count, or switch off Strict mode in settings."
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary,

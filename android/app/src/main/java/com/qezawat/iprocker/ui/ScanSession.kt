@@ -105,14 +105,31 @@ class ScanSession private constructor(private val app: Context) {
                             else -> "${report.cleanCount} usable addresses found."
                         }
                         _state.update {
-                            it.copy(scanning = false, report = report, phase = "done", inFlight = 0, message = note)
+                            it.copy(scanning = false, report = report, phase = "done", inFlight = 0, message = note, lastOutcome = note)
                         }
                         saveNow(finished = true)
                     }
 
                     is ScannerBridge.Event.Failed -> {
                         _state.update {
-                            it.copy(scanning = false, phase = "failed", inFlight = 0, message = event.message)
+                            // A Stop ends the scan through the same error path;
+                            // say it was stopped and keep what it reached.
+                            val stopped = it.phase == "stopping"
+                            val outcome = when {
+                                stopped && it.hits == 0 ->
+                                    "Stopped after ${it.tested} probed. No address answered: your network may be " +
+                                        "blocking this range, or the port and SNI do not match your config."
+                                stopped -> "Stopped after ${it.tested} probed, ${it.hits} answered."
+                                it.hits == 0 -> "${event.message} No address answered."
+                                else -> event.message
+                            }
+                            it.copy(
+                                scanning = false,
+                                phase = if (stopped) "stopped" else "failed",
+                                inFlight = 0,
+                                message = outcome,
+                                lastOutcome = outcome,
+                            )
                         }
                         saveNow(finished = false)
                     }
@@ -175,6 +192,7 @@ class ScanSession private constructor(private val app: Context) {
                 liveHits = emptyList(),
                 report = null,
                 message = null,
+                lastOutcome = null,
                 configApplied = null,
             )
         }

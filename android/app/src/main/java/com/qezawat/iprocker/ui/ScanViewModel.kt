@@ -27,6 +27,12 @@ data class UiState(
 
     /** A message shown once, then cleared. */
     val message: String? = null,
+    /**
+     * Why the last scan ended (finished with nothing, failed, stopped). Unlike
+     * [message] it stays on screen, so a scan where nothing answered still
+     * says so after the snackbar is gone.
+     */
+    val lastOutcome: String? = null,
     /** Set when a config link was parsed, describing what it changed. */
     val configApplied: String? = null,
 
