@@ -434,8 +434,8 @@ fun SettingsSheet(
                     color = MaterialTheme.colorScheme.onSurface,
                 )
                 Text(
-                    "Lines splits one CIDR or IP per line (a pasted file). Comma keeps the " +
-                        "single-line comma form.",
+                    "Both modes accept one entry per line, commas or spaces, IPv4 and " +
+                        "IPv6; this only matters for older saved lists.",
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary,
                 )
@@ -537,8 +537,10 @@ fun SettingsSheet(
                 SectionLabel("Custom ranges")
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    "Comma-separated CIDRs to add to the scan, for example " +
-                        "104.16.0.0/16, 172.67.0.0/16.",
+                    "IPv4 or IPv6 addresses or CIDRs, one per line or separated by " +
+                        "commas or spaces, for example 104.16.0.0/16, 1.2.3.4 or " +
+                        "2606:4700::6810:84e5. [IPv6]:port and ip:port also work; " +
+                        "lines that are not addresses are skipped.",
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary,
                 )
@@ -564,7 +566,7 @@ fun SettingsSheet(
                         onChange { it.copy(customRanges = v, importMode = mode) }
                     },
                     label = { Text("Extra CIDRs / IPs") },
-                    placeholder = { Text("1.2.3.0/24\n5.6.7.8\n# one per line or comma-separated") },
+                    placeholder = { Text("1.2.3.0/24\n5.6.7.8\n2606:4700::6810:84e5\n# one per line or comma-separated") },
                     singleLine = false,
                     maxLines = 8,
                     minLines = 3,

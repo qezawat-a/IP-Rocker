@@ -237,3 +237,55 @@ func TestIPv6OnlyAndNeighbours(t *testing.T) {
 		}
 	}
 }
+
+func TestParseCustomListLenientFormats(t *testing.T) {
+	in := "\ufeff1.2.3.4\r\n" +
+		"5.6.7.0/24 # office\r\n" +
+		"2606:4700:3033::6815:3e1\n" +
+		"[2606:4700::1]:443, [2a06:98c1:3120::3]\n" +
+		"9.9.9.9:8443 ; 2606:4700:7::/48\n" +
+		"fe80::1%wlan0\n" +
+		"https://8.8.4.4:2053/path\n" +
+		"104.16.1.1 443 120ms\n" +
+		"1.2.3.4\n" + // duplicate
+		"not-an-ip.example\n" +
+		"ip latency\n"
+	res := ParseCustomListLenient(in)
+	want := []string{
+		"1.2.3.4/32", "5.6.7.0/24", "2606:4700:3033::6815:3e1/128",
+		"2606:4700::1/128", "2a06:98c1:3120::3/128", "9.9.9.9/32",
+		"2606:4700:7::/48", "fe80::1/128", "8.8.4.4/32", "104.16.1.1/32",
+	}
+	if len(res.Ranges) != len(want) {
+		t.Fatalf("got %v, want %v", res.Ranges, want)
+	}
+	for i := range want {
+		if res.Ranges[i] != want[i] {
+			t.Fatalf("entry %d: got %q, want %q (all: %v)", i, res.Ranges[i], want[i], res.Ranges)
+		}
+	}
+	if len(res.Skipped) != 1 || res.Skipped[0] != "not-an-ip.example" {
+		t.Fatalf("skipped = %v", res.Skipped)
+	}
+}
+
+func TestOnlyCustomIPv6Source(t *testing.T) {
+	ranges, err := ParseCustomList("2606:4700:3033::6815:3e1\n2606:4700::6810:84e5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, err := NewSource(Options{IPv4: true, ExtraCIDRs: ranges, OnlyExtra: true, SkipDirty: true, Seed: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for ip := range src.Stream(make(chan struct{}), 10) {
+		got[ip.String()] = true
+	}
+	if len(got) != 2 || !got["2606:4700:3033::6815:3e1"] || !got["2606:4700::6810:84e5"] {
+		t.Fatalf("stream = %v", got)
+	}
+	if n := AddressCount(ranges, 1000); n != 2 {
+		t.Fatalf("AddressCount = %d", n)
+	}
+}

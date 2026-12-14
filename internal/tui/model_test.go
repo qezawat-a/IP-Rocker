@@ -1,6 +1,8 @@
 package tui
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -640,5 +642,56 @@ func fakeReport() *scanner.Report {
 				Reputation: &reputation.Info{Verdict: reputation.VerdictCaution, RiskPercent: 31},
 			},
 		},
+	}
+}
+
+// A terminal without bracketed paste sends each pasted line break as an enter
+// key. Enter must add a line in the ranges editor, not accept the list after
+// its first address.
+func TestRangesEditorEnterAddsLines(t *testing.T) {
+	m := New("test")
+	m.page = pageSetup
+	m.set.rangesIdx = 2
+	for i, r := range m.set.rows() {
+		if r == rowRangesList {
+			m.rowIdx = i
+		}
+	}
+	m = send(m, key("c"))
+	for _, line := range []string{"1.2.3.4", "2606:4700:3033::6815:3e1", "[2606:4700::1]:443"} {
+		m = send(m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(line)}, key("enter"))
+		if !m.editing {
+			t.Fatalf("enter closed the editor after %q", line)
+		}
+	}
+	m = send(m, tea.KeyMsg{Type: tea.KeyCtrlD})
+	if m.editing {
+		t.Fatalf("ctrl+d did not accept: %s", m.errMsg)
+	}
+	if got := m.set.customRangeCount(); got != 3 {
+		t.Fatalf("customRangeCount = %d, want 3", got)
+	}
+}
+
+// "f" on the setup page loads the ips.txt kept in the working folder and
+// switches the scope to scan only it.
+func TestFKeyLoadsIPsTxt(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	content := "# my list\r\n1.2.3.4\r\n2606:4700::6810:84e5\r\n5.6.7.0/24 # office\r\nbad.line.here\r\n"
+	if err := os.WriteFile(filepath.Join(dir, "ips.txt"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m := New("test")
+	m.page = pageSetup
+	m = send(m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("f")})
+	if m.set.rangesIdx != 2 {
+		t.Fatalf("scope = %d, want only custom", m.set.rangesIdx)
+	}
+	if got := m.set.customRangeCount(); got != 3 {
+		t.Fatalf("customRangeCount = %d, want 3 (err %q)", got, m.errMsg)
+	}
+	if !strings.Contains(m.note, "1 bad") {
+		t.Fatalf("note = %q", m.note)
 	}
 }

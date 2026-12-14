@@ -131,7 +131,26 @@ Best: 104.25.228.176:443 — score 71.3, 🟢 clean risk 5.7%, United States San
 | `-strict` | false | Accept only fully clean addresses |
 | `-no-reputation` | false | Run fully offline |
 | `-cidr` / `-only-cidr` | | Extra ranges / restrict scope to them |
+| `-ips` | | Read a list file; `auto` uses `ips.txt` in the current folder or next to the binary |
 | `-out` / `-json` | | Write `ip:port` lines / full report |
+
+### Custom IP lists (ips.txt)
+
+Custom lists take IPv4 and IPv6, bare addresses or CIDRs, one per line or
+separated by commas or spaces. `1.2.3.4:443`, `[2606:4700::1]`,
+`[2606:4700::1]:443`, CRLF files and `#` comments all work; lines that are not
+addresses are skipped with a warning.
+
+- **CLI flags:** `iprocker -no-ui -only-cidr` with no list scans `ips.txt` from
+  the current folder (or next to the binary). `-ips auto`, `-ips my.txt` or a
+  positional file path also work.
+- **Terminal UI:** an `ips.txt` in the folder is preloaded as the custom list;
+  press `f` on the setup page to scan only it (or type a path when there is
+  none). In the paste editor, `enter` adds a line, `ctrl+d` accepts and
+  `ctrl+o` loads `ips.txt`.
+- **Android:** Settings → Custom ranges → *Import file*, or paste the list.
+
+Exports write IPv6 as `[addr]:port`, so a saved list can be imported again.
 
 ## A note on REALITY
 

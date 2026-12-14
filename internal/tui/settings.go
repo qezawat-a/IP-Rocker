@@ -28,6 +28,9 @@ const (
 	rowFamily
 	rowRanges
 	rowRangesList
+	// rowIPsPath is not shown as a row: it is the single-line prompt for a list
+	// file path, opened by "f" when no ips.txt is found automatically.
+	rowIPsPath
 )
 
 // pill is one choice on a setup row. A zero Custom marks the free-entry slot.
@@ -181,6 +184,21 @@ func (s settings) ipv4() bool { return s.familyIdx != 2 }
 func (s settings) ipv6() bool { return s.familyIdx != 0 }
 
 func (s settings) topN() int { return topValues[s.topIdx] }
+
+// loadList reads a list file leniently into the custom list, one normalised
+// range per line, and reports how many ranges it holds and how many lines
+// were skipped as unreadable.
+func (s *settings) loadList(path string) (n, skipped int, err error) {
+	res, err := cfranges.LoadIPsFile(path)
+	if err != nil {
+		return 0, 0, err
+	}
+	if len(res.Ranges) == 0 {
+		return 0, len(res.Skipped), nil
+	}
+	s.rangesText = strings.Join(res.Ranges, "\n")
+	return len(res.Ranges), len(res.Skipped), nil
+}
 
 // ranges returns the validated custom ranges, or nil when none are set.
 func (s settings) ranges() ([]string, error) {
@@ -392,12 +410,12 @@ func (s settings) hintFor(r setupRow) string {
 		case 1:
 			return "built-in Cloudflare ranges plus your pasted list"
 		case 2:
-			return "only your pasted list; the built-in ranges are ignored"
+			return "only your pasted list; the built-in ranges are ignored. f loads ips.txt"
 		default:
-			return "the built-in Cloudflare edge ranges"
+			return "the built-in Cloudflare edge ranges. f scans only your ips.txt"
 		}
 	case rowRangesList:
-		return "paste IPs or CIDRs, one per line or comma-separated; bare IPs become /32; # comments ignored"
+		return "IPv4 or IPv6, one per line or comma-separated; bare IPs become /32 or /128; # comments ignored. enter edits, f loads ips.txt"
 	}
 	return ""
 }
@@ -436,7 +454,10 @@ func (s settings) costLine() string {
 // no custom slot selected.
 func (s settings) customPrompt(r setupRow) (prompt, initial string) {
 	if r == rowRangesList {
-		return "paste IPs or CIDRs, one per line or comma-separated", s.rangesText
+		return "paste IPs or CIDRs (IPv4 or IPv6), one per line or comma-separated", s.rangesText
+	}
+	if r == rowIPsPath {
+		return "path to your IP list file", cfranges.DefaultIPsFile
 	}
 	ps, idx := s.pillsFor(r)
 	if idx != len(ps)-1 || !ps[len(ps)-1].custom {

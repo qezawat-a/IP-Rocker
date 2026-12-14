@@ -229,6 +229,17 @@ func (s *Scanner) Run(ctx context.Context) (*Report, error) {
 		return nil, err
 	}
 
+	// A scan of only a short custom list (a few pasted IPs, an ips.txt) holds
+	// fewer addresses than the requested count. Cap the count at the list's
+	// size so the progress bar reaches 100% and the sweep ends as soon as
+	// every address is probed, instead of redrawing duplicates.
+	count := s.opts.Count
+	if s.opts.Ranges.OnlyExtra && count > 0 {
+		if n := cfranges.AddressCount(s.opts.Ranges.ExtraCIDRs, count); n > 0 && n < count {
+			count = n
+		}
+	}
+
 	var (
 		mu      sync.Mutex
 		results []*probe.Result
@@ -244,14 +255,14 @@ func (s *Scanner) Run(ctx context.Context) (*Report, error) {
 	// reflected honestly in the progress bar rather than overshooting 100%.
 	s.report(Progress{
 		Phase: PhaseProbing,
-		Total: int64(s.opts.Count) * int64(len(s.opts.Ports)),
+		Total: int64(count) * int64(len(s.opts.Ports)),
 	})
 	// Phase 1 is a fast reachability sweep: TLS + /cdn-cgi/trace only. The
 	// expensive checks run in Phase 2 on the addresses that answered.
 	deepCfg := s.opts.Probe
 	quick := s.opts.Probe.Quick()
 	done := ctx.Done()
-	stream := src.Stream(done, s.opts.Count)
+	stream := src.Stream(done, count)
 	hitIPs := s.probeStream(ctx, stream, quick, collect)
 
 	// Pass 2: expand around every address that answered, since Cloudflare

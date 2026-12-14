@@ -15,7 +15,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net"
 	"strings"
 	"sync"
 	"time"
@@ -320,29 +319,21 @@ func (r *ScanRequest) toOptions(listener ProgressListener) (scanner.Options, err
 		return scanner.Options{}, err
 	}
 
-	var extra []string
-	// Import mode selects how the custom ranges text is split. "lines" accepts a
-	// file pasted line-by-line (one CIDR or IP per line), which is what most
-	// exported lists actually look like; "comma" keeps the old single-line
-	// comma-separated form. Blank lines and comments are ignored either way.
-	raw := r.extraCIDRs
-	if r.importMode == "lines" {
-		raw = strings.ReplaceAll(raw, "\n", ",")
+	// The custom ranges text is read leniently whatever the import mode: one
+	// entry per line, comma or space separated, IPv4 or IPv6, bare, CIDR,
+	// bracketed or with a :port, so a pasted list or an imported ips.txt scans
+	// instead of failing the whole scan on one odd line. Unreadable entries are
+	// skipped and reported in the log.
+	parsed := cfranges.ParseCustomListLenient(r.extraCIDRs)
+	extra := parsed.Ranges
+	if len(parsed.Skipped) > 0 && listener != nil {
+		listener.OnLog(skippedNote(parsed.Skipped))
 	}
-	for _, c := range strings.Split(raw, ",") {
-		c = strings.TrimSpace(c)
-		if c == "" || strings.HasPrefix(c, "#") {
-			continue
+	if r.onlyExtra && len(extra) == 0 {
+		if len(parsed.Skipped) > 0 {
+			return scanner.Options{}, fmt.Errorf("none of the custom entries is a valid IP or CIDR (for example %q)", parsed.Skipped[0])
 		}
-		// A bare IP is treated as a /32 so a pasted ip list still scans.
-		if net.ParseIP(c) != nil {
-			if ip := net.ParseIP(c); ip != nil && ip.To4() == nil {
-				c += "/128"
-			} else {
-				c += "/32"
-			}
-		}
-		extra = append(extra, c)
+		return scanner.Options{}, fmt.Errorf("\"Only these ranges\" is on but no custom IPs or CIDRs are entered")
 	}
 
 	opts := scanner.Options{
@@ -442,3 +433,23 @@ func BlockProfileJSON() string {
 // CloudflareTLSPortsCSV lets the app populate its port chips without hardcoding
 // the list on the Kotlin side.
 func CloudflareTLSPortsCSV() string { return netports.CloudflareTLSCSV() }
+
+// skippedNote summarises entries the custom list reader could not use.
+func skippedNote(skipped []string) string {
+	const show = 3
+	head := skipped
+	if len(head) > show {
+		head = head[:show]
+	}
+	note := fmt.Sprintf("Skipped %d custom entr", len(skipped))
+	if len(skipped) == 1 {
+		note += "y"
+	} else {
+		note += "ies"
+	}
+	note += " that are not IPs or CIDRs: " + strings.Join(head, ", ")
+	if len(skipped) > show {
+		note += ", ..."
+	}
+	return note
+}

@@ -9,8 +9,10 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"net"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -45,8 +47,8 @@ func main() {
 		sni         = flag.String("sni", "", "TLS server name; empty rotates Cloudflare hostnames")
 		host        = flag.String("host", "", "HTTP Host header; empty uses the SNI")
 		strict      = flag.Bool("strict", false, "only accept addresses that are clean on every axis")
-		extra       = flag.String("cidr", "", "comma-separated IPs/CIDRs to include (bare IPs become /32)")
-		ipsFile     = flag.String("ips", "", "read IPs/CIDRs from a text file, one per line")
+		extra       = flag.String("cidr", "", "IPs/CIDRs to include, IPv4 or IPv6, separated by commas, spaces or newlines (bare IPs become /32 or /128)")
+		ipsFile     = flag.String("ips", "", "read IPs/CIDRs from a text file (one per line, IPv4 or IPv6); \"auto\" uses ./ips.txt or the one next to the binary")
 		only        = flag.Bool("only-cidr", false, "scan only the CIDRs given by -cidr or -ips")
 		configLink  = flag.String("config", "", "vless://, trojan:// or vmess:// config link to pin SNI/Host/path/port")
 
@@ -146,22 +148,35 @@ func main() {
 		}
 	}
 
-	if *ipsFile != "" {
-		fileCIDRs, err := loadIPList(*ipsFile)
+	// -ips auto, or -only-cidr with no list given at all, reads the ips.txt
+	// kept in the project folder (current directory or next to the binary).
+	listFile := strings.TrimSpace(*ipsFile)
+	if strings.EqualFold(listFile, "auto") || (listFile == "" && *only && len(extraCIDRs) == 0 && flag.NArg() == 0) {
+		found := cfranges.FindIPsFile()
+		if found == "" {
+			if strings.EqualFold(listFile, "auto") || *only {
+				fail(fmt.Errorf("no %s found in the current folder or next to the binary; pass -ips <file> or -cidr", cfranges.DefaultIPsFile))
+			}
+		}
+		listFile = found
+	}
+	files := []string{}
+	if listFile != "" {
+		files = append(files, listFile)
+	}
+	files = append(files, flag.Args()...)
+	for _, f := range files {
+		fileCIDRs, err := loadIPList(f)
 		if err != nil {
-			fail(fmt.Errorf("loading %s: %w", *ipsFile, err))
+			fail(fmt.Errorf("loading %s: %w", f, err))
+		}
+		if !*quiet {
+			fmt.Fprintf(os.Stderr, "loaded %d ranges from %s\n", len(fileCIDRs), f)
 		}
 		extraCIDRs = append(extraCIDRs, fileCIDRs...)
 	}
-
-	if flag.NArg() > 0 {
-		filePath := flag.Arg(0)
-
-		fileCIDRs, err := loadIPList(filePath)
-		if err != nil {
-			fail(fmt.Errorf("loading %s: %w", filePath, err))
-		}
-		extraCIDRs = append(extraCIDRs, fileCIDRs...)
+	if *only && len(extraCIDRs) == 0 {
+		fail(fmt.Errorf("-only-cidr needs at least one IP or CIDR from -cidr, -ips or a list file"))
 	}
 
 	// Reparse after -config because a config link may pin a different port.
@@ -296,20 +311,23 @@ func transportOf(wsPath string) string {
 // loadIPList reads a text file containing one IP or CIDR per line. Blank lines
 // and lines starting with # are ignored. It is the file-based equivalent of
 // the -cidr flag, allowing the user to pass ips.txt or ranges.txt directly.
+// loadIPList reads a list file leniently: IPv4 and IPv6, bare or CIDR,
+// bracketed or with a :port, one per line or separated by commas or spaces.
+// Lines that are not addresses are reported on stderr and skipped.
 func loadIPList(path string) ([]string, error) {
-	data, err := os.ReadFile(path)
+	res, err := cfranges.LoadIPsFile(path)
 	if err != nil {
 		return nil, err
 	}
-	var out []string
-	for _, raw := range strings.Split(string(data), "\n") {
-		line := strings.TrimSpace(raw)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
+	if len(res.Skipped) > 0 {
+		show := res.Skipped
+		if len(show) > 3 {
+			show = show[:3]
 		}
-		out = append(out, line)
+		fmt.Fprintf(os.Stderr, "warning: skipped %d entries in %s that are not IPs or CIDRs: %s\n",
+			len(res.Skipped), path, strings.Join(show, ", "))
 	}
-	return out, nil
+	return res.Ranges, nil
 }
 
 func printReport(r *scanner.Report, top int) {
@@ -391,7 +409,7 @@ func writeJSON(path string, r *scanner.Report) error {
 func writeList(path string, r *scanner.Report) error {
 	var b strings.Builder
 	for _, c := range r.Clean() {
-		fmt.Fprintf(&b, "%s:%d\n", c.IP, c.Port)
+		fmt.Fprintf(&b, "%s\n", net.JoinHostPort(c.IP, strconv.Itoa(c.Port)))
 	}
 	return os.WriteFile(path, []byte(b.String()), 0o644)
 }

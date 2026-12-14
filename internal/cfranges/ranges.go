@@ -174,38 +174,176 @@ type Options struct {
 
 // ParseCustomList splits a pasted list of IPs and CIDRs into validated ranges.
 //
-// It accepts newline- and comma-separated entries (so a pasted file and a
-// single line both work), ignores blank lines and # comments, and turns a bare
-// IP into a /32 (or /128 for IPv6). The result is ready for Options.ExtraCIDRs.
+// It is the strict form of ParseCustomListLenient: the same input formats are
+// accepted, but any entry that is not an IP or CIDR is an error naming it, so
+// a typo is caught where it was typed.
 func ParseCustomList(raw string) ([]string, error) {
-	var out []string
-	for _, entry := range strings.FieldsFunc(raw, func(r rune) bool {
-		return r == ',' || r == '\n' || r == '\r'
-	}) {
-		entry = strings.TrimSpace(entry)
-		if entry == "" || strings.HasPrefix(entry, "#") {
-			continue
+	res := ParseCustomListLenient(raw)
+	if len(res.Skipped) > 0 {
+		return nil, fmt.Errorf("%q is not a valid IP or CIDR", res.Skipped[0])
+	}
+	if len(res.Ignored) > 0 {
+		return nil, fmt.Errorf("%q is not a valid IP or CIDR", res.Ignored[0])
+	}
+	return res.Ranges, nil
+}
+
+// ParseResult is what ParseCustomListLenient made of a pasted list.
+type ParseResult struct {
+	// Ranges are the valid entries, each a CIDR (a bare IP becomes /32 or
+	// /128), de-duplicated and in input order.
+	Ranges []string
+	// Skipped are entries that looked like an address but did not parse.
+	Skipped []string
+	// Ignored are tokens with no '.' or ':' (a port, a latency, a header
+	// word) that the lenient reader drops without complaint.
+	Ignored []string
+}
+
+// ParseCustomListLenient reads a pasted list or a whole ips.txt file.
+//
+// Entries may be separated by newlines (LF or CRLF), commas, semicolons,
+// spaces, tabs or '|', so a file, a single comma line and a column copied from
+// a scanner's output all work. '#' starts a comment to the end of the line.
+// Each entry may be an IPv4 or IPv6 address or CIDR, and these common forms
+// are normalised: "1.2.3.4:443", "[2606:4700::1]", "[2606:4700::1]:443",
+// "fe80::1%wlan0", and a URL such as "https://1.2.3.4:8443/path". Pure numbers
+// and words with no '.' or ':' (ports, latencies, headers) are ignored
+// silently; anything else that fails to parse is reported in Skipped.
+func ParseCustomListLenient(raw string) ParseResult {
+	var res ParseResult
+	seen := map[string]struct{}{}
+	for _, line := range strings.FieldsFunc(raw, func(r rune) bool { return r == '\n' || r == '\r' }) {
+		if i := strings.Index(line, "#"); i >= 0 {
+			line = line[:i]
 		}
-		// "1.2.3.0/24 # frankfurt" — keep the entry, drop the comment.
-		if i := strings.Index(entry, "#"); i >= 0 {
-			entry = strings.TrimSpace(entry[:i])
-			if entry == "" {
+		for _, tok := range strings.FieldsFunc(line, func(r rune) bool {
+			switch r {
+			case ',', ';', ' ', '\t', '|', '\u00a0', '\u200b', '\ufeff':
+				return true
+			}
+			return false
+		}) {
+			tok = strings.Trim(tok, "\"'`()<>{}")
+			if tok == "" {
 				continue
 			}
-		}
-		if ip := net.ParseIP(entry); ip != nil {
-			if ip.To4() != nil {
-				entry += "/32"
-			} else {
-				entry += "/128"
+			cidr, ok := NormalizeEntry(tok)
+			if !ok {
+				if strings.ContainsAny(tok, ".:") {
+					res.Skipped = append(res.Skipped, tok)
+				} else {
+					res.Ignored = append(res.Ignored, tok)
+				}
+				continue
 			}
+			if _, dup := seen[cidr]; dup {
+				continue
+			}
+			seen[cidr] = struct{}{}
+			res.Ranges = append(res.Ranges, cidr)
 		}
-		if _, _, err := net.ParseCIDR(entry); err != nil {
-			return nil, fmt.Errorf("%q is not a valid IP or CIDR", entry)
-		}
-		out = append(out, entry)
 	}
-	return out, nil
+	return res
+}
+
+// NormalizeEntry turns one list entry into a CIDR string, reporting false when
+// it is not an address or range.
+func NormalizeEntry(tok string) (string, bool) {
+	tok = strings.TrimSpace(tok)
+	// URL: keep only the host part.
+	if i := strings.Index(tok, "://"); i >= 0 {
+		tok = tok[i+3:]
+		if j := strings.IndexAny(tok, "/?#"); j >= 0 {
+			tok = tok[:j]
+		}
+		if j := strings.LastIndex(tok, "@"); j >= 0 {
+			tok = tok[j+1:]
+		}
+	}
+	// [v6] or [v6]:port, optionally followed by a /prefix inside or after.
+	if strings.HasPrefix(tok, "[") {
+		if j := strings.Index(tok, "]"); j > 0 {
+			inner, rest := tok[1:j], tok[j+1:]
+			if strings.HasPrefix(rest, "/") {
+				inner += rest
+			}
+			tok = inner
+		}
+	}
+	// Zone index (fe80::1%wlan0) never belongs in a scan range.
+	if i := strings.Index(tok, "%"); i >= 0 {
+		k := strings.Index(tok[i:], "/")
+		if k >= 0 {
+			tok = tok[:i] + tok[i+k:]
+		} else {
+			tok = tok[:i]
+		}
+	}
+	if strings.Contains(tok, "/") {
+		_, n, err := net.ParseCIDR(tok)
+		if err != nil {
+			return "", false
+		}
+		return n.String(), true
+	}
+	if ip := net.ParseIP(tok); ip != nil {
+		// ::ffff:1.2.3.4 is an IPv4 address in IPv6 notation; scan it as IPv4.
+		if v4 := ip.To4(); v4 != nil {
+			return v4.String() + "/32", true
+		}
+		return ip.String() + "/128", true
+	}
+	// host:port, where only an IPv4 host can be unbracketed.
+	if host, port, err := net.SplitHostPort(tok); err == nil && isPort(port) {
+		if ip := net.ParseIP(host); ip != nil {
+			if v4 := ip.To4(); v4 != nil {
+				return v4.String() + "/32", true
+			}
+			return ip.String() + "/128", true
+		}
+	}
+	return "", false
+}
+
+func isPort(s string) bool {
+	if s == "" || len(s) > 5 {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// AddressCount returns how many addresses the given CIDRs hold, capped at
+// limit so a /48 does not overflow. It lets a scan of a short list stop at the
+// list's size instead of drawing duplicates until it gives up.
+func AddressCount(cidrs []string, limit int) int {
+	total := 0
+	for _, c := range cidrs {
+		_, n, err := net.ParseCIDR(strings.TrimSpace(c))
+		if err != nil {
+			continue
+		}
+		ones, bits := n.Mask.Size()
+		host := bits - ones
+		if host >= 31 {
+			return limit
+		}
+		size := 1 << host
+		// randomInNet never picks .0 or .255 in an IPv4 block of 256+.
+		if bits == 32 && host >= 8 {
+			size -= 2 * (size / 256)
+		}
+		total += size
+		if total >= limit {
+			return limit
+		}
+	}
+	return total
 }
 
 // NewSource builds a weighted address generator.

@@ -8,7 +8,9 @@ package export
 import (
 	"encoding/base64"
 	"fmt"
+	stdnet "net"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -63,7 +65,9 @@ func (t Template) nodeName(ip string, idx int) string {
 func RawEndpoints(eps []Endpoint) string {
 	var b strings.Builder
 	for _, e := range eps {
-		fmt.Fprintf(&b, "%s:%d\n", e.IP, e.Port)
+		// hostPort brackets IPv6 ([2606:4700::1]:443) so the line
+		// stays unambiguous and can be imported again.
+		fmt.Fprintf(&b, "%s\n", hostPort(e.IP, e.Port))
 	}
 	return strings.TrimRight(b.String(), "\n")
 }
@@ -92,7 +96,7 @@ func V2RayLinks(t Template, eps []Endpoint) string {
 		u := url.URL{
 			Scheme:   "vless",
 			User:     url.User(t.uuid()),
-			Host:     fmt.Sprintf("%s:%d", e.IP, e.Port),
+			Host:     hostPort(e.IP, e.Port),
 			RawQuery: q.Encode(),
 			Fragment: t.nodeName(e.IP, i),
 		}
@@ -183,4 +187,9 @@ func Render(format string, t Template, eps []Endpoint) string {
 	default:
 		return RawEndpoints(eps)
 	}
+}
+
+// hostPort joins an address and port, bracketing IPv6 as URLs require.
+func hostPort(ip string, port int) string {
+	return stdnet.JoinHostPort(ip, strconv.Itoa(port))
 }

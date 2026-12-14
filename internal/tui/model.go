@@ -9,7 +9,9 @@ package tui
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -61,6 +63,8 @@ type Model struct {
 	ta      textarea.Model
 	editRow setupRow
 	errMsg  string
+	// note is a non-error status line on the setup page (a loaded ips.txt).
+	note string
 
 	configLink string
 	linkNote   string
@@ -91,15 +95,62 @@ func New(version string) Model {
 	ta.Placeholder = "1.2.3.0/24\n5.6.7.8\n# my panel"
 	ta.CharLimit = 0
 	ta.ShowLineNumbers = false
+	// The default MaxHeight (99) also caps how many lines enter can add, which
+	// cut long lists typed or pasted line by line. The viewport height is set
+	// separately, so lift the cap.
+	ta.MaxHeight = 0
 	ta.SetWidth(60)
 	ta.SetHeight(5)
 
-	return Model{
+	m := Model{
 		version: version,
 		set:     defaultSettings(),
 		input:   ti,
 		ta:      ta,
 	}
+	// An ips.txt in the project folder is preloaded into the custom list, so
+	// choosing "Add custom" or "Only custom" scans it with no typing. The scope
+	// itself stays on the built-in ranges until the user picks it.
+	if path := cfranges.FindIPsFile(); path != "" {
+		if n, skipped, err := m.set.loadList(path); err == nil && n > 0 {
+			m.note = fmt.Sprintf("%d ranges from %s are ready as your custom list", n, path)
+			if skipped > 0 {
+				m.note += fmt.Sprintf(" (%d bad lines skipped)", skipped)
+			}
+		}
+	}
+	return m
+}
+
+// loadIPsFile reads path (or ips.txt found automatically when path is empty)
+// into the custom list and switches the scope to scan it.
+func (m Model) loadIPsFile(path string) Model {
+	if path == "" {
+		path = cfranges.FindIPsFile()
+	}
+	if path == "" {
+		return m
+	}
+	n, skipped, err := m.set.loadList(path)
+	if err != nil {
+		m.errMsg = err.Error()
+		m.note = ""
+		return m
+	}
+	if n == 0 {
+		m.errMsg = "no IPs or CIDRs found in " + path
+		m.note = ""
+		return m
+	}
+	if m.set.rangesIdx == 0 {
+		m.set.rangesIdx = 2 // Only custom: the point of loading a list is to scan it
+	}
+	m.errMsg = ""
+	m.note = fmt.Sprintf("loaded %d ranges from %s", n, path)
+	if skipped > 0 {
+		m.note += fmt.Sprintf(" (%d bad lines skipped)", skipped)
+	}
+	return m
 }
 
 // Run starts the interactive interface.
@@ -192,8 +243,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m Model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	// Text entry owns every key except the accept/cancel pair. The ranges paste
-	// is a multiline field, so there enter inserts a newline and ctrl+d accepts;
-	// everywhere else enter accepts and the field is single-line.
+	// is a multiline field, so there enter inserts a newline and ctrl+d (or
+	// ctrl+s) accepts; everywhere else enter accepts and the field is
+	// single-line. Enter must not accept here: a terminal without bracketed
+	// paste (Termux, many SSH apps) sends each pasted line break as an enter
+	// key, which used to accept the list after its first address.
 	if m.editing {
 		if m.editRow == rowRangesList {
 			switch k.String() {
@@ -201,7 +255,22 @@ func (m Model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.editing = false
 				m.errMsg = ""
 				return m, nil
-			case "ctrl+d", "enter":
+			case "ctrl+o":
+				path := cfranges.FindIPsFile()
+				if path == "" {
+					m.errMsg = "no ips.txt in the current folder or next to the binary"
+					return m, nil
+				}
+				res, err := cfranges.LoadIPsFile(path)
+				if err != nil {
+					m.errMsg = err.Error()
+					return m, nil
+				}
+				m.ta.SetValue(strings.Join(res.Ranges, "\n"))
+				m.errMsg = ""
+				m.note = fmt.Sprintf("loaded %d ranges from %s; ctrl+d to accept", len(res.Ranges), path)
+				return m, nil
+			case "ctrl+d", "ctrl+s":
 				if err := m.set.applyCustom(m.editRow, m.ta.Value()); err != nil {
 					m.errMsg = err.Error()
 					return m, nil
@@ -228,6 +297,18 @@ func (m Model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.errMsg = ""
 			return m, nil
 		case "enter":
+			if m.editRow == rowIPsPath {
+				m.editing = false
+				path := strings.TrimSpace(m.input.Value())
+				if path == "" {
+					return m, nil
+				}
+				m = m.loadIPsFile(path)
+				if m.errMsg != "" {
+					m.editing = true
+				}
+				return m, nil
+			}
 			if m.page == pageConfigLink {
 				m.configLink = strings.TrimSpace(m.input.Value())
 				m.editing = false
@@ -363,6 +444,14 @@ func (m Model) keySetup(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.startScan()
 	case "s":
 		return m.startScan()
+	case "f":
+		// Scan the IP list kept in the project folder. With no ips.txt found,
+		// ask for a path instead.
+		if path := cfranges.FindIPsFile(); path != "" {
+			m = m.loadIPsFile(path)
+			return m, nil
+		}
+		return m.openEditor(rowIPsPath)
 	}
 	return m, nil
 }
@@ -442,7 +531,7 @@ func (m *Model) writeList() error {
 	name := fmt.Sprintf("iprocker-%s.txt", time.Now().Format("20060102-150405"))
 	var b strings.Builder
 	for _, c := range clean {
-		fmt.Fprintf(&b, "%s:%d\n", c.IP, c.Port)
+		fmt.Fprintf(&b, "%s\n", net.JoinHostPort(c.IP, strconv.Itoa(c.Port)))
 	}
 	if err := os.WriteFile(name, []byte(b.String()), 0o644); err != nil {
 		return err
@@ -644,7 +733,7 @@ func (m Model) viewSetup() string {
 		sb.WriteString("\n  " + styText.Render(prompt) + "\n")
 		if m.editRow == rowRangesList {
 			sb.WriteString(m.ta.View() + "\n")
-			sb.WriteString(styHint.Render("  enter newline   ctrl+d accept   esc cancel") + "\n")
+			sb.WriteString(styHint.Render("  enter newline   ctrl+d accept   ctrl+o load ips.txt   esc cancel") + "\n")
 		} else {
 			sb.WriteString(m.input.View() + "\n")
 			sb.WriteString(styHint.Render("  enter accept   esc cancel") + "\n")
@@ -652,9 +741,11 @@ func (m Model) viewSetup() string {
 	}
 	if m.errMsg != "" {
 		sb.WriteString("\n  " + styBad.Render("! "+m.errMsg) + "\n")
+	} else if m.note != "" {
+		sb.WriteString("\n  " + styGood.Render(m.note) + "\n")
 	}
 
-	sb.WriteString("\n" + m.keyHint("↑/↓ row", "←/→ value", "c custom", "s start", "esc back") + "\n")
+	sb.WriteString("\n" + m.keyHint("↑/↓ row", "←/→ value", "c custom", "f ips.txt", "s start", "esc back") + "\n")
 	return sb.String()
 }
 
