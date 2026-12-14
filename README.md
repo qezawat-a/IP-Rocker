@@ -16,11 +16,23 @@ IP ROCKER measures all of that, then ranks cleanliness above speed.
 | 1 | Weighted candidate generation | Cloudflare blocks differ enormously in pollution. Probe budget goes where clean addresses live instead of uniformly at random. |
 | 2 | TLS handshake + `/cdn-cgi/trace` | Confirms a real Cloudflare edge answered, not a middlebox impersonating one. |
 | 3 | Idle hold | Keeps a connection open with no traffic. Filtering that permits the first request and then sends a reset is caught here — the single most common false positive in latency-only scanners. |
-| 4 | Real payload transfer | Downloads (and optionally uploads) actual bytes. Rejects paths that answer but cannot carry traffic. |
+| 4 | Real payload transfer | Downloads (and optionally uploads) actual bytes through the edge to `speed.cloudflare.com`. Rejects paths that answer but cannot carry traffic. |
 | 5 | WebSocket upgrade | Verifies the transport a CDN-fronted config depends on. An edge serving HTTP but refusing upgrades is useless for that purpose. |
 | 6 | Neighbour expansion | A working edge usually sits in a run of working edges. Every hit is expanded outward, turning a few lucky draws into a usable list. |
-| 7 | Reputation rating | Every answering address is rated for proxy / VPN / Tor / abuse flags plus owner and ASN abuse ratios. |
-| 8 | Composite ranking | Reputation 35%, latency 25%, stability 20%, download 15%, upload 5%. |
+| 7 | Long test (optional) | Keeps one connection busy for 15 s on the top survivors. Catches filters that only reset a flow after 10-15 s of real traffic. |
+| 8 | Reputation rating (optional) | Rates answering addresses for proxy / VPN / Tor / abuse flags plus owner and ASN abuse ratios. |
+| 9 | Composite ranking | Latency 35%, stability 35%, download 20%, upload 10%. |
+
+### Optional tests
+
+- **Upload test** (`-upload <bytes>`, Android: Settings → Upload test). A
+  network failure is retried once; a refusal from the speed-test server itself
+  (for example HTTP 429 when thousands of edges are tested in a row) is shown
+  as *upload skipped* and does not reject the edge.
+- **Long test** (`-long-test`, `-long-test-ms`, Android: Settings → Long test).
+  Always talks to `speed.cloudflare.com`, so it works with a custom SNI/Host
+  from your own config. Two failures in a row or three slow rounds (under
+  64 KB/s) reject the edge.
 
 ### Measured block pollution
 
@@ -48,7 +60,8 @@ so penalising it would rank all candidates equally badly and destroy the signal.
 
 ## Reputation data
 
-Provider: [ipapi.is](https://ipapi.is). It accepts **100 addresses per POST with
+Reputation lookups are off by default; turn them on with `-reputation` (CLI)
+or in the app's settings. Provider: [ipapi.is](https://ipapi.is). It accepts **100 addresses per POST with
 no API key**, which is what makes reputation filtering practical inside a
 scanner — a full scan's worth of hits is rated in a handful of requests.
 
@@ -60,7 +73,7 @@ passing risky addresses.
 
 ### Android
 
-Grab the APK from the [releases page](https://github.com/Qezawat/IP-ROCKER/releases/latest):
+Grab the APK from the [releases page](https://github.com/qezawat-a/IP-Rocker/releases/latest):
 
 | File | Use |
 |---|---|
@@ -88,14 +101,21 @@ go build -o iprocker ./cmd/iprocker
 # Use your own config's front, so results match real traffic
 ./iprocker -sni panel.example.com -host panel.example.com -ws-path '/?ed=2560' -require-ws
 
-# Only accept addresses clean on every axis
-./iprocker -strict -count 1500
+# Or pin everything from a config link
+./iprocker -config 'vless://...'
 
-# Offline: skip reputation lookups entirely
-./iprocker -no-reputation
+# Several ports, plus the long test on the best results
+./iprocker -ports 443,2053,8443 -long-test
 
-# Export
+# Only accept addresses clean on every axis, with reputation lookups
+./iprocker -strict -reputation -count 1500
+
+# IPv4 + IPv6
+./iprocker -family 46
+
+# Export (raw ip:port, or clash / singbox / base64 configs)
 ./iprocker -out clean.txt -json report.json
+./iprocker -format clash -uuid <your-uuid> -out clash.yaml
 ```
 
 Sample output:
@@ -119,20 +139,28 @@ Best: 104.25.228.176:443 — score 71.3, 🟢 clean risk 5.7%, United States San
 | `-count` | 400 | Addresses probed in the first pass |
 | `-concurrency` | 64 | Parallel probes |
 | `-port` | 443 | Edge port |
+| `-ports` | | Several ports, e.g. `443,2053,8443`; `all` uses every Cloudflare TLS port |
+| `-family` | 4 | `4`, `46` (IPv4 + IPv6) or `6` |
 | `-mode` | http | `tcp`, `tls` or `http` |
 | `-tries` | 3 | Attempts per address |
 | `-timeout` | 6s | Per-attempt timeout |
 | `-hold` | 3s | Idle hold duration; `0` disables the reset check |
-| `-download` | 262144 | Download sample bytes; `0` disables |
+| `-download` | 1048576 | Download sample bytes; `0` disables |
 | `-upload` | 0 | Upload sample bytes; `0` disables |
+| `-long-test` / `-long-test-ms` | false / 15000 | Sustained test on the top survivors |
 | `-ws-path` | | WebSocket path to verify |
 | `-require-ws` | false | Reject edges refusing the upgrade |
 | `-sni` / `-host` | rotating | TLS server name / HTTP Host header |
+| `-config` | | `vless://`, `trojan://` or `vmess://` link to pin SNI/Host/path/port |
 | `-strict` | false | Accept only fully clean addresses |
-| `-no-reputation` | false | Run fully offline |
+| `-reputation` | false | Look up IP reputation for each result |
 | `-cidr` / `-only-cidr` | | Extra ranges / restrict scope to them |
 | `-ips` | | Read a list file; `auto` uses `ips.txt` in the current folder or next to the binary |
-| `-out` / `-json` | | Write `ip:port` lines / full report |
+| `-top` | 20 | How many results to print |
+| `-out` / `-json` | | Write results / full JSON report |
+| `-format` / `-uuid` | raw | Export as `raw`, `clash`, `singbox` or `base64`; uuid for config exports |
+| `-ui` / `-no-ui` | auto | Force the terminal UI / the plain scan |
+| `-quiet` / `-version` | | Hide progress / print version |
 
 ### Custom IP lists (ips.txt)
 
