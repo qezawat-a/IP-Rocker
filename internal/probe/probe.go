@@ -548,12 +548,23 @@ func deepChecks(ctx context.Context, ip net.IP, sni, host, scheme string, cfg Co
 	if cfg.UploadBytes > 0 {
 		att.UploadTested = true
 		bps, err := measureUpload(ctx, speedClient, scheme, speedTestHost, cfg)
+		if err != nil && !isEndpointError(err) && ctx.Err() == nil {
+			// One retry: a single reset or timeout on a busy mobile uplink is
+			// noise, not proof the edge cannot carry upstream traffic.
+			bps, err = measureUpload(ctx, speedClient, scheme, speedTestHost, cfg)
+		}
 		if err != nil {
-			// An enabled upload test that fails is recorded as zero; score
-			// evaluation turns this into an unusable candidate. This keeps a
-			// bidirectional test from being reported as healthy after timeout.
 			att.UploadBps = 0
-			att.addNote("upload: " + err.Error())
+			if isEndpointError(err) {
+				// speed.cloudflare.com rate-limits /__up (HTTP 429) when a
+				// scan posts to it from thousands of edges in a row. That is
+				// the endpoint refusing, not the edge failing: record it but
+				// do not reject the edge for it.
+				att.addNote("upload skipped: " + err.Error())
+			} else {
+				// A real transfer failure (reset/timeout twice) stays fatal.
+				att.addNote("upload: " + err.Error())
+			}
 		} else {
 			att.UploadBps = bps
 		}
@@ -660,91 +671,105 @@ type LongResult struct {
 	Err string
 }
 
-// LongTest holds a single TLS connection to the edge open for d, repeatedly
-// fetching chunks of /__down?bytes=N through it. A connection that survives
-// d with consistent throughput is one a real session can ride; one that
-// resets, stalls or drops mid-test will be caught here, where the existing
-// 3 s idle hold could not. This is the test that addresses the gap between
-// "Phase 2 says healthy" and "live VPN goes red after a few minutes": the
-// filter that resets only after 10-15 s of real traffic is the one most
-// scanners miss, and this is what surfaces it.
+// LongTest keeps one connection to the edge busy for d, repeatedly fetching
+// chunks of /__down?bytes=N through it. A connection that survives d with
+// data flowing is one a real session can ride; one that resets, stalls or
+// drops mid-test is caught here, where the short idle hold could not. This
+// targets filters that only reset a flow after 10-15 s of real traffic.
+//
+// The test talks to speed.cloudflare.com (TLS SNI and HTTP Host), exactly like
+// the Phase 2 download. The sni and host arguments are the user's VLESS/Trojan
+// front; sending /__down to that front returned a small error page, the
+// chunk never completed, and every edge failed with "context deadline
+// exceeded (held 5s, 0 bytes)" even though it was perfectly healthy.
 func LongTest(ctx context.Context, ip net.IP, sni, host string, cfg Config) LongResult {
+	_ = sni
+	_ = host
 	if cfg.LongTestDuration <= 0 {
 		return LongResult{Err: "long test disabled"}
 	}
-	if host == "" {
-		host = sni
-	}
 	d := cfg.LongTestDuration
-	// A 256 KB chunk keeps individual requests short while still producing
-	// real traffic. 64 KB is too small to outpace a per-packet reset filter.
 	chunk := int64(256 * 1024)
-	timeout := d + 5*time.Second
-	if cfg.Timeout > 0 && cfg.Timeout*2 > timeout {
-		timeout = cfg.Timeout * 2
+	// Per-round budget: generous on mobile links, but bounded so one stalled
+	// chunk cannot hide behind the whole test window.
+	round := 8 * time.Second
+	if cfg.Timeout > round {
+		round = cfg.Timeout
 	}
-
-	dialCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	tlsDialer := &tls.Dialer{
-		NetDialer: &net.Dialer{},
-		Config: &tls.Config{
-			ServerName:         sni,
-			InsecureSkipVerify: cfg.InsecureSkipVerify,
-			MinVersion:         tls.VersionTLS12,
-		},
-	}
-	conn, err := tlsDialer.DialContext(dialCtx, "tcp", dialTarget(ip, cfg.Port))
-	if err != nil {
-		return LongResult{Err: "dial: " + cleanErr(err)}
-	}
-	defer conn.Close()
 
 	scheme := "https"
 	if isHTTPPort(cfg.Port) {
 		scheme = "http"
 	}
+	tr := pinnedTransport(ip, cfg.Port, speedTestHost, cfg.InsecureSkipVerify, round)
+	// One connection only: the point is to keep the same flow alive.
+	tr.MaxConnsPerHost = 1
+	tr.MaxIdleConnsPerHost = 1
+	defer tr.CloseIdleConnections()
+	client := &http.Client{
+		Transport: tr,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 
 	start := time.Now()
 	deadline := start.Add(d)
 	var total int64
-	rounds := 0
 	stalls := 0
+	errorsInRow := 0
 
-	for {
+	fetch := func(path string, limit int64) (int64, time.Duration, error) {
+		rctx, cancel := context.WithTimeout(ctx, round)
+		defer cancel()
+		req, err := http.NewRequestWithContext(rctx, http.MethodGet,
+			fmt.Sprintf("%s://%s%s", scheme, speedTestHost, path), nil)
+		if err != nil {
+			return 0, 0, err
+		}
+		req.Host = speedTestHost
+		req.Header.Set("User-Agent", browserUA)
+		t0 := time.Now()
+		resp, err := client.Do(req)
+		if err != nil {
+			return 0, time.Since(t0), errors.New(cleanErr(err))
+		}
+		defer resp.Body.Close()
+		n, err := io.Copy(io.Discard, io.LimitReader(resp.Body, limit))
+		dur := time.Since(t0)
+		if resp.StatusCode < 200 || resp.StatusCode >= 400 {
+			return n, dur, fmt.Errorf("HTTP %d", resp.StatusCode)
+		}
+		if err != nil {
+			return n, dur, errors.New(cleanErr(err))
+		}
+		return n, dur, nil
+	}
+
+	for time.Now().Before(deadline) {
 		if ctx.Err() != nil {
 			return LongResult{Bytes: total, Duration: time.Since(start), Err: "cancelled"}
 		}
-		if time.Now().After(deadline) {
-			break
+		n, dur, err := fetch(fmt.Sprintf("/__down?bytes=%d", chunk), chunk*2)
+		total += n
+		if err != nil {
+			// The speed-test endpoint rate-limiting us (429) or refusing the
+			// path says nothing about the edge. Stop the data phase and let
+			// the final liveness check decide, instead of failing the edge.
+			if strings.HasPrefix(err.Error(), "HTTP ") {
+				break
+			}
+			// One transient error on a mobile link is noise; two in a row on
+			// the same flow is the reset/stall pattern this test exists for.
+			errorsInRow++
+			if errorsInRow >= 2 {
+				return LongResult{Bytes: total, Duration: time.Since(start), Err: err.Error()}
+			}
+			continue
 		}
-		// Read fresh trace from the held connection. A reset filter will
-		// surface here as a write or read error.
-		url := fmt.Sprintf("%s://%s/__down?bytes=%d", scheme, speedTestHost, chunk)
-		req := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\nConnection: keep-alive\r\n\r\n",
-			url, host, browserUA)
-		// Per-round deadline so a stalled chunk cannot eat the whole budget.
-		if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
-			return LongResult{Bytes: total, Duration: time.Since(start), Err: "set deadline: " + cleanErr(err)}
-		}
-		rdStart := time.Now()
-		if _, err := conn.Write([]byte(req)); err != nil {
-			return LongResult{Bytes: total, Duration: time.Since(start), Err: "write: " + cleanErr(err)}
-		}
-		// Read until we have consumed the response headers and the chunk body.
-		// io.ReadAll with a generous cap is enough — the chunk is bounded.
-		readCtx, readCancel := context.WithTimeout(dialCtx, 5*time.Second)
-		n, readErr := readWithTimeout(readCtx, conn, chunk+1024)
-		readCancel()
-		rdDur := time.Since(rdStart)
-		if readErr != nil {
-			return LongResult{Bytes: total, Duration: time.Since(start), Err: "read: " + readErr.Error()}
-		}
-		// Anything under 1 MB/s sustained across a 256 KB chunk is a
-		// filter-side throttle — a healthy edge does not move that slowly.
-		// Track stalls but keep going: one slow round is not proof, three is.
-		if int64(rdDur) > 0 && n*int64(time.Second)/int64(rdDur) < 256<<10 {
+		errorsInRow = 0
+		// Under 64 KB/s for three rounds in a row is a filter-side throttle.
+		if dur > 0 && float64(n)/dur.Seconds() < 64*1024 {
 			stalls++
 			if stalls >= 3 {
 				return LongResult{Bytes: total, Duration: time.Since(start), Err: "sustained stall (filter throttle)"}
@@ -752,85 +777,14 @@ func LongTest(ctx context.Context, ip net.IP, sni, host string, cfg Config) Long
 		} else {
 			stalls = 0
 		}
-		total += n
-		rounds++
 	}
 
-	// After the holding window, send one final GET on the same connection to
-	// prove it is still up. A reset during the idle stretch shows up here.
-	probeReq := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\nConnection: close\r\n\r\n",
-		cfg.TracePath, host, browserUA)
-	if err := conn.SetDeadline(time.Now().Add(3 * time.Second)); err == nil {
-		if _, err := conn.Write([]byte(probeReq)); err == nil {
-			buf := make([]byte, 256)
-			n, _ := conn.Read(buf)
-			if n == 0 || !strings.Contains(string(buf[:n]), "HTTP/1.") {
-				return LongResult{Bytes: total, Duration: time.Since(start),
-					Err: "connection died during long test (no HTTP response after hold)"}
-			}
-		} else {
-			return LongResult{Bytes: total, Duration: time.Since(start),
-				Err: "connection reset after long test hold: " + cleanErr(err)}
-		}
+	// After the window, prove the flow is still alive with one more request.
+	if _, _, err := fetch(cfg.TracePath, 4<<10); err != nil && !strings.HasPrefix(err.Error(), "HTTP ") {
+		return LongResult{Bytes: total, Duration: time.Since(start),
+			Err: "connection died after long test: " + err.Error()}
 	}
-
-	return LongResult{
-		Held:     true,
-		Bytes:    total,
-		Duration: time.Since(start),
-	}
-}
-
-// readWithTimeout reads up to max bytes from conn, returning when the chunk
-// is complete or the timeout fires. It returns the actual byte count read.
-func readWithTimeout(ctx context.Context, conn net.Conn, max int64) (int64, error) {
-	done := make(chan struct{})
-	var (
-		n     int64
-		readE error
-	)
-	go func() {
-		buf := make([]byte, 32*1024)
-		for n < max {
-			if ctx.Err() != nil {
-				break
-			}
-			_ = conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-			r, err := conn.Read(buf)
-			if r > 0 {
-				n += int64(r)
-			}
-			if err != nil {
-				if err == io.EOF {
-					break
-				}
-				// Treat a per-iteration read deadline as "no more data right
-				// now, check completion below"; the chunk-size heuristic decides
-				// whether the response is finished.
-				if ne, ok := err.(net.Error); ok && ne.Timeout() {
-					// If we have at least the chunk we asked for, we are done.
-					if n >= max*9/10 {
-						break
-					}
-					// Otherwise keep reading; the outer deadline will trip.
-					continue
-				}
-				readE = err
-				break
-			}
-		}
-		close(done)
-	}()
-	select {
-	case <-ctx.Done():
-		// Best-effort: if the deadline hit but data was already read, accept it.
-		if n >= max/2 {
-			return n, nil
-		}
-		return n, ctx.Err()
-	case <-done:
-		return n, readE
-	}
+	return LongResult{Held: true, Bytes: total, Duration: time.Since(start)}
 }
 
 // warmSpeedConnection opens (and leaves idle in the pool) a connection to the

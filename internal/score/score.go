@@ -197,7 +197,7 @@ func Evaluate(r *probe.Result, c Criteria) *Candidate {
 	// Upload is an explicit user-enabled requirement. A timeout, reset, or
 	// rejected upload leaves UploadBps at zero; that must not be treated as a
 	// usable bidirectional edge when the upload test was requested.
-	if stats.uploadTested && stats.uploadBps <= 0 {
+	if stats.uploadTested && stats.uploadBps <= 0 && !stats.uploadEndpointUnavailable {
 		cand.Healthy = false
 		cand.Notes = append(cand.Notes, "upload test failed")
 	}
@@ -273,6 +273,10 @@ type stats struct {
 	// "endpoint not reachable" from "edge answered but moved no data", which is
 	// the real middlebox signature.
 	downloadEndpointUnavailable bool
+	// uploadEndpointUnavailable mirrors downloadEndpointUnavailable for the
+	// upload test: the /__up endpoint refused (e.g. HTTP 429 rate limit), so a
+	// zero upload is "not measured", not "edge failed".
+	uploadEndpointUnavailable bool
 }
 
 func summarise(r *probe.Result) stats {
@@ -300,6 +304,9 @@ func summarise(r *probe.Result) stats {
 			// endpoint.
 			if strings.HasPrefix(a.Note, "download skipped") {
 				s.downloadEndpointUnavailable = true
+			}
+			if strings.Contains(a.Note, "upload skipped") {
+				s.uploadEndpointUnavailable = true
 			}
 		}
 		if a.TLSOk {
@@ -373,6 +380,9 @@ func foldDeep(s *stats, d *probe.Attempt) {
 		s.notes = append(s.notes, d.Note)
 		if strings.Contains(d.Note, "download skipped") {
 			s.downloadEndpointUnavailable = true
+		}
+		if strings.Contains(d.Note, "upload skipped") {
+			s.uploadEndpointUnavailable = true
 		}
 	}
 	if d.Err != "" {
