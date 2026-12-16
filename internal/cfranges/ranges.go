@@ -334,9 +334,15 @@ func AddressCount(cidrs []string, limit int) int {
 			return limit
 		}
 		size := 1 << host
-		// randomInNet never picks .0 or .255 in an IPv4 block of 256+.
-		if bits == 32 && host >= 8 {
-			size -= 2 * (size / 256)
+		// randomInNet avoids the all-zero host byte, and also the all-ones
+		// host byte once the block reaches /24. Count the addresses it can
+		// actually return, not the mathematical block size.
+		if bits == 32 && host > 0 {
+			if host >= 8 {
+				size -= 2
+			} else {
+				size--
+			}
 		}
 		total += size
 		if total >= limit {

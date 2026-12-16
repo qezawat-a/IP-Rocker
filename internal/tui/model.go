@@ -142,9 +142,7 @@ func (m Model) loadIPsFile(path string) Model {
 		m.note = ""
 		return m
 	}
-	if m.set.rangesIdx == 0 {
-		m.set.rangesIdx = 2 // Only custom: the point of loading a list is to scan it
-	}
+	m.set.rangesIdx = 2 // Only custom: the point of loading a list is to scan it
 	m.errMsg = ""
 	m.note = fmt.Sprintf("loaded %d ranges from %s", n, path)
 	if skipped > 0 {
@@ -481,6 +479,10 @@ func (m Model) openEditor(row setupRow) (tea.Model, tea.Cmd) {
 
 func (m Model) keyResults(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	clean := m.cleanList()
+	limit := m.resultLimit()
+	if m.resultIdx >= limit {
+		m.resultIdx = max(0, limit-1)
+	}
 	switch k.String() {
 	case "ctrl+c", "q":
 		return m, tea.Quit
@@ -491,11 +493,11 @@ func (m Model) keyResults(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.resultIdx--
 		}
 	case "down", "j":
-		if m.resultIdx < len(clean)-1 {
+		if m.resultIdx < limit-1 {
 			m.resultIdx++
 		}
 	case "enter", "right", "l":
-		if m.resultIdx < len(clean) {
+		if m.resultIdx < limit {
 			m.detail = clean[m.resultIdx]
 			m.page = pageDetail
 		}
@@ -521,10 +523,23 @@ func (m Model) cleanList() []*score.Candidate {
 	return m.report.Candidates
 }
 
+// resultLimit is how many rows the results table shows, honouring the
+// "Show top" setting without letting the cursor move to hidden rows.
+func (m Model) resultLimit() int {
+	n := len(m.cleanList())
+	if top := m.set.topN(); top > 0 && top < n {
+		return top
+	}
+	return n
+}
+
 // writeList saves the clean endpoints next to the working directory, which is
 // what the user actually wants to paste into a panel.
 func (m *Model) writeList() error {
-	clean := m.cleanList()
+	if m.report == nil {
+		return fmt.Errorf("nothing to write")
+	}
+	clean := m.report.Clean()
 	if len(clean) == 0 {
 		return fmt.Errorf("nothing to write")
 	}
@@ -867,10 +882,7 @@ func (m Model) viewResults() string {
 			"IP", "SCORE", "PING", "")) + "\n")
 	}
 
-	limit := m.set.topN()
-	if limit <= 0 || limit > len(list) {
-		limit = len(list)
-	}
+	limit := m.resultLimit()
 	// Keep the selected row on screen on a short terminal.
 	from := 0
 	visible := 14

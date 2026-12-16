@@ -42,6 +42,7 @@ class ScanSession private constructor(private val app: Context) {
     val state: StateFlow<UiState> = _state.asStateFlow()
 
     private var saveJob: Job? = null
+    private val saveLock = Any()
     private val seen = HashSet<String>()
 
     init {
@@ -95,7 +96,14 @@ class ScanSession private constructor(private val app: Context) {
 
                     is ScannerBridge.Event.Finished -> {
                         val report = event.report
+                        // The Go scanner returns the partial report on cancel, so a
+                        // Stop arrives here as Finished rather than Failed.
+                        val stopped = _state.value.phase == "stopping"
                         val note = when {
+                            stopped && report.hits == 0L ->
+                                "Stopped after ${report.tested} probed. No address answered: your network may be " +
+                                    "blocking this range, or the port and SNI do not match your config."
+                            stopped -> "Stopped after ${report.tested} probed, ${report.hits} answered."
                             report.cleanCount == 0 && report.hits > 0 ->
                                 "${report.hits} addresses answered but none passed every check. " +
                                     "Try turning off Strict, lowering the minimum speed, or scanning more addresses."
@@ -105,9 +113,16 @@ class ScanSession private constructor(private val app: Context) {
                             else -> "${report.cleanCount} usable addresses found."
                         }
                         _state.update {
-                            it.copy(scanning = false, report = report, phase = "done", inFlight = 0, message = note, lastOutcome = note)
+                            it.copy(
+                                scanning = false,
+                                report = report,
+                                phase = if (stopped) "stopped" else "done",
+                                inFlight = 0,
+                                message = note,
+                                lastOutcome = note,
+                            )
                         }
-                        saveNow(finished = true)
+                        saveNow(finished = !stopped)
                     }
 
                     is ScannerBridge.Event.Failed -> {
@@ -153,16 +168,22 @@ class ScanSession private constructor(private val app: Context) {
     }
 
     private fun saveNow(finished: Boolean) {
+        // Cancel a pending debounced save so it cannot overwrite this snapshot
+        // with finished=false after the scan has already ended.
+        saveJob?.cancel()
+        saveJob = null
         val s = _state.value
         scope.launch(Dispatchers.IO) {
-            store.save(
-                ResultStore.Saved(
-                    liveHits = s.liveHits,
-                    report = s.report,
-                    finished = finished,
-                    savedAtMs = System.currentTimeMillis(),
-                ),
-            )
+            synchronized(saveLock) {
+                store.save(
+                    ResultStore.Saved(
+                        liveHits = s.liveHits,
+                        report = s.report,
+                        finished = finished,
+                        savedAtMs = System.currentTimeMillis(),
+                    ),
+                )
+            }
         }
     }
 
@@ -188,7 +209,7 @@ class ScanSession private constructor(private val app: Context) {
                 tested = 0,
                 hits = 0,
                 inFlight = 0,
-                total = it.settings.count,
+                total = it.settings.count * it.settings.selectedPorts().size,
                 liveHits = emptyList(),
                 report = null,
                 message = null,
@@ -216,16 +237,20 @@ class ScanSession private constructor(private val app: Context) {
                     _state.update { it.copy(configApplied = "Using your config: $applied") }
                 }
             }.onFailure { e ->
+                val outcome = e.message ?: "Could not start the scan"
                 _state.update {
-                    it.copy(scanning = false, phase = "failed", message = e.message ?: "Could not start the scan")
+                    it.copy(scanning = false, phase = "failed", message = outcome, lastOutcome = outcome)
                 }
             }
         }
     }
 
     fun stopScan() {
-        bridge.stop()
+        // Mark stopping first: the Go scanner can deliver its partial report
+        // immediately after cancel, and Finished uses this phase to tell a
+        // stopped scan from a completed one.
         _state.update { it.copy(phase = "stopping") }
+        bridge.stop()
     }
 
     fun update(transform: (UiState) -> UiState) = _state.update(transform)

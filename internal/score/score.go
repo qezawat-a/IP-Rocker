@@ -153,7 +153,7 @@ func Evaluate(r *probe.Result, c Criteria) *Candidate {
 			cand.Notes = append(cand.Notes, "no successful attempt")
 		}
 	}
-	if r.Mode != "tcp" && !stats.tlsOk && r.Port != 80 {
+	if r.Mode != "tcp" && !stats.tlsOk && !probe.IsHTTPPort(r.Port) {
 		cand.Healthy = false
 		cand.Notes = append(cand.Notes, "TLS handshake never completed")
 	}

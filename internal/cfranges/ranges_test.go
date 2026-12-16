@@ -289,3 +289,26 @@ func TestOnlyCustomIPv6Source(t *testing.T) {
 		t.Fatalf("AddressCount = %d", n)
 	}
 }
+
+// AddressCount must match the addresses randomInNet can actually return, or a
+// short custom list makes the progress bar stall and the stream spin on misses.
+func TestAddressCountMatchesUniqueHosts(t *testing.T) {
+	cases := []struct {
+		cidr string
+		want int
+	}{
+		{"192.0.2.0/24", 254},
+		{"192.0.2.0/25", 127},
+		{"192.0.2.0/23", 510},
+		{"192.0.2.0/30", 3},
+		{"192.0.2.0/31", 1},
+		{"192.0.2.1/32", 1},
+		{"192.0.2.0/16", 65534},
+		{"2001:db8::/126", 4},
+	}
+	for _, tc := range cases {
+		if got := AddressCount([]string{tc.cidr}, 100000); got != tc.want {
+			t.Errorf("AddressCount(%s) = %d, want %d", tc.cidr, got, tc.want)
+		}
+	}
+}
