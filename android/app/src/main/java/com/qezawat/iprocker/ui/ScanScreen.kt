@@ -121,10 +121,14 @@ fun ScanScreen(viewModel: ScanViewModel = viewModel()) {
             uri ?: return@rememberLauncherForActivityResult
             val text = viewModel.exportWorkingText()
             if (text.isEmpty()) return@rememberLauncherForActivityResult
-            context.contentResolver.openOutputStream(uri)?.use { out ->
-                out.write(text.toByteArray(Charsets.UTF_8))
-            }
-            viewModel.updateMessage("Exported working_ips.txt")
+            val ok = runCatching {
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(text.toByteArray(Charsets.UTF_8))
+                } ?: error("could not open the selected file")
+            }.isSuccess
+            viewModel.updateMessage(
+                if (ok) "Exported working_ips.txt" else "Could not export working_ips.txt",
+            )
         },
     )
 
@@ -246,7 +250,9 @@ fun ScanScreen(viewModel: ScanViewModel = viewModel()) {
                         onSelect = viewModel::setFilter,
                     )
                 }
-                if (report != null && report.cleanCount == 0 && report.candidates.isNotEmpty()) {
+                if (report != null && report.cleanCount == 0 &&
+                    (report.candidates.isNotEmpty() || report.answered.isNotEmpty())
+                ) {
                     item {
                         Text(
                             "No retained address passed every check. If you only need " +
@@ -341,7 +347,8 @@ private fun ControlCard(
             // addresses by default. They used to copy every scanned address.
             val finalReport = state.report
             val usable = finalReport?.cleanCount ?: state.liveHits.count { it.healthy }
-            if (usable > 0 || (state.settings.exportMode == "phase1" && state.liveHits.isNotEmpty())) {
+            val phase1Available = finalReport?.answered?.isNotEmpty() == true || state.liveHits.isNotEmpty()
+            if (usable > 0 || (state.settings.exportMode == "phase1" && phase1Available)) {
                 IconButton(
                     onClick = onCopy,
                     modifier = Modifier.semantics { contentDescription = "Copy usable endpoints" },
@@ -359,7 +366,9 @@ private fun ControlCard(
             }
             // Share button — always visible when there are results, so the user
             // can send the list straight to Telegram, WhatsApp, etc.
-            if (state.report?.candidates?.isNotEmpty() == true || state.liveHits.isNotEmpty()) {
+            val hasResults = finalReport?.let { it.candidates.isNotEmpty() || it.answered.isNotEmpty() } == true ||
+                state.liveHits.isNotEmpty()
+            if (hasResults) {
                 IconButton(
                     onClick = onShare,
                     modifier = Modifier.semantics { contentDescription = "Share results" },

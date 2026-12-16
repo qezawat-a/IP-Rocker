@@ -188,3 +188,23 @@ func TestFastButNoDataIsFlagged(t *testing.T) {
 		t.Errorf("expected a middlebox warning, got notes: %v", cand.Notes)
 	}
 }
+
+// Plain-HTTP edge ports do not complete a TLS handshake, so they must not be
+// rejected for missing TLS. TLS ports still require it.
+func TestHTTPPortDoesNotRequireTLS(t *testing.T) {
+	r := &probe.Result{IP: net.ParseIP("10.0.0.1"), Port: 8080, Mode: "http"}
+	r.Attempts = []probe.Attempt{{
+		Latency: 50 * time.Millisecond, HTTPOk: true, HTTPStatus: 200, Colo: "FRA",
+	}}
+	if cand := Evaluate(r, DefaultCriteria()); !cand.Healthy {
+		t.Fatalf("plain HTTP port was rejected: %v", cand.Notes)
+	}
+
+	tlsPort := &probe.Result{IP: net.ParseIP("10.0.0.2"), Port: 443, Mode: "http"}
+	tlsPort.Attempts = []probe.Attempt{{
+		Latency: 50 * time.Millisecond, HTTPOk: true, HTTPStatus: 200, Colo: "FRA",
+	}}
+	if cand := Evaluate(tlsPort, DefaultCriteria()); cand.Healthy {
+		t.Fatal("TLS port without a TLS handshake was accepted")
+	}
+}

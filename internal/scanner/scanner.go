@@ -223,6 +223,9 @@ func New(opts Options) *Scanner {
 // Run executes a full hunt and blocks until it finishes or ctx is cancelled.
 func (s *Scanner) Run(ctx context.Context) (*Report, error) {
 	start := time.Now()
+	s.tested.Store(0)
+	s.hits.Store(0)
+	s.inFlight.Store(0)
 
 	src, err := cfranges.NewSource(s.opts.Ranges)
 	if err != nil {
@@ -263,7 +266,7 @@ func (s *Scanner) Run(ctx context.Context) (*Report, error) {
 	quick := s.opts.Probe.Quick()
 	done := ctx.Done()
 	stream := src.Stream(done, count)
-	hitIPs := s.probeStream(ctx, stream, quick, collect)
+	hitIPs := s.probeStream(ctx, stream, quick, PhaseProbing, collect)
 
 	// Pass 2: expand around every address that answered, since Cloudflare
 	// allocates working edges in contiguous runs.
@@ -307,7 +310,7 @@ func (s *Scanner) Run(ctx context.Context) (*Report, error) {
 				ch <- n
 			}
 			close(ch)
-			s.probeStream(ctx, ch, quick, collect)
+			s.probeStream(ctx, ch, quick, PhaseNeighbors, collect)
 		}
 	}
 
@@ -515,7 +518,7 @@ func phase2Top(cands []*score.Candidate, topN int) []*score.Candidate {
 
 // probeStream probes every address arriving on src and returns those that
 // answered, for neighbour expansion.
-func (s *Scanner) probeStream(ctx context.Context, src <-chan net.IP, probeCfg probe.Config, collect func(*probe.Result)) []net.IP {
+func (s *Scanner) probeStream(ctx context.Context, src <-chan net.IP, probeCfg probe.Config, phase Phase, collect func(*probe.Result)) []net.IP {
 	sem := make(chan struct{}, s.opts.Concurrency)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
@@ -566,7 +569,7 @@ func (s *Scanner) probeStream(ctx context.Context, src <-chan net.IP, probeCfg p
 					}
 				}
 				s.report(Progress{
-					Phase:    PhaseProbing,
+					Phase:    phase,
 					Hits:     s.hits.Load(),
 					Tested:   s.tested.Load(),
 					InFlight: s.inFlight.Load(),
@@ -652,6 +655,9 @@ func (s *Scanner) longTestTop(ctx context.Context, cands []*score.Candidate) {
 				host = sni
 			}
 			res := probe.LongTest(ctx, ip, sni, host, cfg)
+			if ctx.Err() != nil {
+				return
+			}
 			if !res.Held {
 				c.Healthy = false
 				note := "long test failed: " + res.Err

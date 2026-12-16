@@ -695,3 +695,76 @@ func TestFKeyLoadsIPsTxt(t *testing.T) {
 		t.Fatalf("note = %q", m.note)
 	}
 }
+
+// Pressing f while "Add custom" is selected must switch to "Only custom",
+// because the README promises that f scans only the loaded ips.txt.
+func TestFKeySwitchesFromAddCustomToOnlyCustom(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	if err := os.WriteFile(filepath.Join(dir, "ips.txt"), []byte("1.2.3.4\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m := New("test")
+	m.page = pageSetup
+	m.set.rangesIdx = 1 // Add custom
+	m = send(m, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("f")})
+	if m.set.rangesIdx != 2 {
+		t.Fatalf("scope = %d, want only custom (2)", m.set.rangesIdx)
+	}
+}
+
+// The cursor must not move to rows hidden by the "Show top" limit, or Enter
+// opens a detail page for an address the user cannot see.
+func TestResultCursorStopsAtVisibleLimit(t *testing.T) {
+	m := New("test")
+	m.page = pageResults
+	m.set.topIdx = 0 // Show top 10
+	cands := make([]*score.Candidate, 0, 12)
+	for i := 0; i < 12; i++ {
+		cands = append(cands, &score.Candidate{
+			IP: "10.0.0." + itoa(i+1), Port: 443, Total: float64(100 - i), Healthy: true,
+		})
+	}
+	m.report = &scanner.Report{Candidates: cands}
+	for i := 0; i < 20; i++ {
+		m = send(m, key("down"))
+	}
+	if m.resultIdx != 9 {
+		t.Fatalf("cursor = %d, want 9 (last visible row)", m.resultIdx)
+	}
+	m = send(m, key("enter"))
+	if m.detail == nil || m.detail.IP != "10.0.0.10" {
+		t.Fatalf("detail = %#v, want the last visible row", m.detail)
+	}
+}
+
+// Writing the list must not save rejected attempts as if they were usable.
+func TestWriteListRefusesRejectedOnlyReport(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	m := New("test")
+	m.report = &scanner.Report{Candidates: []*score.Candidate{
+		{IP: "5.5.5.5", Port: 443, Healthy: false, Notes: []string{"reset"}},
+	}}
+	if err := m.writeList(); err == nil {
+		t.Fatal("writeList wrote rejected candidates")
+	}
+	entries, _ := os.ReadDir(dir)
+	if len(entries) != 0 {
+		t.Fatalf("writeList created files: %v", entries)
+	}
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var b [20]byte
+	i := len(b)
+	for n > 0 {
+		i--
+		b[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(b[i:])
+}

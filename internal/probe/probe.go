@@ -390,6 +390,10 @@ func isHTTPPort(p int) bool {
 	return false
 }
 
+// IsHTTPPort reports whether p is one of Cloudflare's plain-HTTP edge ports.
+// Callers outside this package need it to avoid requiring TLS on those ports.
+func IsHTTPPort(p int) bool { return isHTTPPort(p) }
+
 func probeHTTP(ctx context.Context, ip net.IP, sni string, cfg Config) Attempt {
 	host := cfg.Host
 	if host == "" {
@@ -599,12 +603,13 @@ func parseTrace(body string) (colo, edgeIP string) {
 	return colo, edgeIP
 }
 
-// holdCheck opens a TLS connection, waits, then confirms the peer is still
-// there by completing a request on that same connection.
-func holdCheck(ctx context.Context, ip net.IP, sni string, cfg Config) bool {
-	dialCtx, cancel := context.WithTimeout(ctx, cfg.Timeout)
-	defer cancel()
-
+// dialEdge opens either a TLS or a plain TCP connection depending on the port.
+func dialEdge(ctx context.Context, ip net.IP, sni string, cfg Config) (net.Conn, error) {
+	target := dialTarget(ip, cfg.Port)
+	if isHTTPPort(cfg.Port) {
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", target)
+	}
 	d := tls.Dialer{
 		NetDialer: &net.Dialer{},
 		Config: &tls.Config{
@@ -613,7 +618,16 @@ func holdCheck(ctx context.Context, ip net.IP, sni string, cfg Config) bool {
 			MinVersion:         tls.VersionTLS12,
 		},
 	}
-	conn, err := d.DialContext(dialCtx, "tcp", dialTarget(ip, cfg.Port))
+	return d.DialContext(ctx, "tcp", target)
+}
+
+// holdCheck opens a connection, waits, then confirms the peer is still
+// there by completing a request on that same connection.
+func holdCheck(ctx context.Context, ip net.IP, sni string, cfg Config) bool {
+	dialCtx, cancel := context.WithTimeout(ctx, cfg.Timeout)
+	defer cancel()
+
+	conn, err := dialEdge(dialCtx, ip, sni, cfg)
 	if err != nil {
 		return false
 	}
@@ -933,15 +947,7 @@ func websocketCheck(ctx context.Context, ip net.IP, sni, host string, cfg Config
 	dialCtx, cancel := context.WithTimeout(ctx, cfg.Timeout)
 	defer cancel()
 
-	d := tls.Dialer{
-		NetDialer: &net.Dialer{},
-		Config: &tls.Config{
-			ServerName:         sni,
-			InsecureSkipVerify: cfg.InsecureSkipVerify,
-			MinVersion:         tls.VersionTLS12,
-		},
-	}
-	conn, err := d.DialContext(dialCtx, "tcp", dialTarget(ip, cfg.Port))
+	conn, err := dialEdge(dialCtx, ip, sni, cfg)
 	if err != nil {
 		return false
 	}
