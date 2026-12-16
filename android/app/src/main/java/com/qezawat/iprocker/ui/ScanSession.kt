@@ -1,6 +1,7 @@
 package com.qezawat.iprocker.ui
 
 import android.content.Context
+import com.qezawat.iprocker.data.BlockInfo
 import com.qezawat.iprocker.data.Candidate
 import com.qezawat.iprocker.data.DnsSeed
 import com.qezawat.iprocker.data.NetworkGuard
@@ -9,17 +10,53 @@ import com.qezawat.iprocker.data.ScanSettings
 import com.qezawat.iprocker.data.ScannerBridge
 import com.qezawat.iprocker.data.SettingsRepository
 import com.qezawat.iprocker.service.ScanService
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import mobile.ScanRequest as GoScanRequest
+
+/** The scanner operations the session needs, with the native request kept behind the bridge. */
+internal interface ScanSessionBridge {
+    val progress: StateFlow<ScannerBridge.Progress>
+    val events: SharedFlow<ScannerBridge.Event>
+
+    fun buildRequest(settings: ScanSettings): Pair<Any, String?>
+    fun start(request: Any)
+    fun stop()
+    fun blockProfile(): List<BlockInfo>
+}
+
+private class AndroidScanSessionBridge(
+    private val bridge: ScannerBridge = ScannerBridge(),
+) : ScanSessionBridge {
+    override val progress: StateFlow<ScannerBridge.Progress> get() = bridge.progress
+    override val events: SharedFlow<ScannerBridge.Event> get() = bridge.events
+
+    override fun buildRequest(settings: ScanSettings): Pair<Any, String?> {
+        val (request, applied) = bridge.buildRequest(settings)
+        return request to applied
+    }
+
+    override fun start(request: Any) {
+        bridge.start(request as GoScanRequest)
+    }
+
+    override fun stop() = bridge.stop()
+
+    override fun blockProfile(): List<BlockInfo> = bridge.blockProfile()
+}
 
 /**
  * The scan lives here, for the whole process, not in the ViewModel.
@@ -31,12 +68,18 @@ import kotlinx.coroutines.withContext
  * service keeps the process alive while it runs, and every hit is saved to
  * disk so even a kill loses nothing.
  */
-class ScanSession private constructor(private val app: Context) {
-
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private val bridge = ScannerBridge()
-    private val settingsRepo = SettingsRepository(app)
-    private val store = ResultStore(app)
+class ScanSession private constructor(
+    private val scope: CoroutineScope,
+    private val ioDispatcher: CoroutineDispatcher,
+    private val bridge: ScanSessionBridge,
+    settingsFlow: Flow<ScanSettings>,
+    private val saveSettings: suspend (ScanSettings) -> Unit,
+    loadSaved: () -> ResultStore.Saved?,
+    private val saveToStore: (ResultStore.Saved) -> Unit,
+    private val isVpnActive: () -> Boolean,
+    private val startScanService: () -> Unit,
+    private val prepareSettings: (ScanSettings) -> DnsSeed.Prepared,
+) {
 
     private val _state = MutableStateFlow(UiState())
     val state: StateFlow<UiState> = _state.asStateFlow()
@@ -47,7 +90,7 @@ class ScanSession private constructor(private val app: Context) {
 
     init {
         // Restore the last scan, finished or interrupted.
-        store.load()?.let { saved ->
+        loadSaved()?.let { saved ->
             saved.liveHits.forEach { seen.add(it.endpoint) }
             _state.update {
                 it.copy(
@@ -63,7 +106,7 @@ class ScanSession private constructor(private val app: Context) {
             }
         }
         scope.launch {
-            settingsRepo.settings.collect { saved ->
+            settingsFlow.collect { saved ->
                 _state.update { it.copy(settings = saved) }
             }
         }
@@ -161,7 +204,7 @@ class ScanSession private constructor(private val app: Context) {
 
     private fun scheduleSave() {
         if (saveJob?.isActive == true) return
-        saveJob = scope.launch(Dispatchers.IO) {
+        saveJob = scope.launch(ioDispatcher) {
             delay(2_000)
             saveNow(finished = false)
         }
@@ -173,9 +216,9 @@ class ScanSession private constructor(private val app: Context) {
         saveJob?.cancel()
         saveJob = null
         val s = _state.value
-        scope.launch(Dispatchers.IO) {
+        scope.launch(ioDispatcher) {
             synchronized(saveLock) {
-                store.save(
+                saveToStore(
                     ResultStore.Saved(
                         liveHits = s.liveHits,
                         report = s.report,
@@ -190,12 +233,12 @@ class ScanSession private constructor(private val app: Context) {
     fun updateSettings(transform: (ScanSettings) -> ScanSettings) {
         val next = transform(_state.value.settings)
         _state.update { it.copy(settings = next) }
-        scope.launch { settingsRepo.save(next) }
+        scope.launch { saveSettings(next) }
     }
 
     fun startScan() {
         if (_state.value.scanning) return
-        if (NetworkGuard.vpnActive(app)) {
+        if (isVpnActive()) {
             _state.update {
                 it.copy(message = "VPN is on. Turn it off and scan again: a scan through a VPN measures the VPN's route, not yours.")
             }
@@ -218,12 +261,12 @@ class ScanSession private constructor(private val app: Context) {
             )
         }
         // Keep the process alive while the scan runs, even with the app closed.
-        ScanService.start(app)
+        startScanService()
 
         scope.launch {
             val result = runCatching {
-                withContext(Dispatchers.IO) {
-                    val prepared = DnsSeed.prepare(_state.value.settings)
+                withContext(ioDispatcher) {
+                    val prepared = prepareSettings(_state.value.settings)
                     val (request, applied) = bridge.buildRequest(prepared.settings)
                     bridge.start(request)
                     prepared.note?.let { note ->
@@ -277,7 +320,48 @@ class ScanSession private constructor(private val app: Context) {
 
         fun get(context: Context): ScanSession =
             instance ?: synchronized(this) {
-                instance ?: ScanSession(context.applicationContext).also { instance = it }
+                instance ?: create(context.applicationContext).also { instance = it }
             }
+
+        private fun create(app: Context): ScanSession {
+            val settingsRepo = SettingsRepository(app)
+            val store = ResultStore(app)
+            return ScanSession(
+                scope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+                ioDispatcher = Dispatchers.IO,
+                bridge = AndroidScanSessionBridge(),
+                settingsFlow = settingsRepo.settings,
+                saveSettings = { settingsRepo.save(it) },
+                loadSaved = { store.load() },
+                saveToStore = { store.save(it) },
+                isVpnActive = { NetworkGuard.vpnActive(app) },
+                startScanService = { ScanService.start(app) },
+                prepareSettings = { DnsSeed.prepare(it) },
+            )
+        }
+
+        internal fun forTest(
+            scope: CoroutineScope,
+            ioDispatcher: CoroutineDispatcher,
+            bridge: ScanSessionBridge,
+            settingsFlow: Flow<ScanSettings> = flowOf(ScanSettings()),
+            saveSettings: suspend (ScanSettings) -> Unit = {},
+            loadSaved: () -> ResultStore.Saved? = { null },
+            saveToStore: (ResultStore.Saved) -> Unit = {},
+            isVpnActive: () -> Boolean = { false },
+            startScanService: () -> Unit = {},
+            prepareSettings: (ScanSettings) -> DnsSeed.Prepared = { DnsSeed.Prepared(it, null) },
+        ): ScanSession = ScanSession(
+            scope = scope,
+            ioDispatcher = ioDispatcher,
+            bridge = bridge,
+            settingsFlow = settingsFlow,
+            saveSettings = saveSettings,
+            loadSaved = loadSaved,
+            saveToStore = saveToStore,
+            isVpnActive = isVpnActive,
+            startScanService = startScanService,
+            prepareSettings = prepareSettings,
+        )
     }
 }
