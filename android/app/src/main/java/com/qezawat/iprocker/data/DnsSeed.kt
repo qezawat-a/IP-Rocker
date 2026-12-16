@@ -58,7 +58,7 @@ object DnsSeed {
             val kept = try {
                 InetAddress.getAllByName(domain)
                     .filterIsInstance<Inet6Address>()
-                    .map { it.hostAddress.substringBefore('%') } // drop the scope id
+                    .mapNotNull { it.hostAddress?.substringBefore('%') } // drop the scope id
                     .filter { ip -> CLOUDFLARE_V6.any { it.contains(ip) } }
                     .distinct()
             } catch (e: Exception) {
