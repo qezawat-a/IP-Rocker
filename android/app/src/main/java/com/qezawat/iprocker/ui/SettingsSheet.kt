@@ -1,22 +1,26 @@
 package com.qezawat.iprocker.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -36,6 +40,7 @@ import com.qezawat.iprocker.ui.theme.VerdictCaution
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -130,41 +135,55 @@ private fun minSpeedAdvice(kbps: Double): String = when {
 }
 
 /**
- * The settings sheet.
+ * The settings page.
  *
- * Each toggle states what it costs and what it buys, because the trade-off
+ * This is a full screen page rather than a bottom sheet, so scrolling up and
+ * down never drags the page closed. Only the back button or system back closes
+ * it. Each toggle states what it costs and what it buys, because the trade-off
  * between scan speed and result quality is the main decision the user makes.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SettingsSheet(
+fun SettingsScreen(
     settings: ScanSettings,
     onChange: ((ScanSettings) -> ScanSettings) -> Unit,
     onImportFile: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
+    BackHandler(onBack = onDismiss)
+    Scaffold(
         containerColor = RockerBackground,
-    ) {
+        topBar = {
+            TopAppBar(
+                title = {
+                    Text(
+                        text = "SCAN SETTINGS",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = RockerAccent,
+                        fontWeight = FontWeight.Bold,
+                    )
+                },
+                navigationIcon = {
+                    IconButton(onClick = onDismiss) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Back to scan",
+                            tint = TextSecondary,
+                        )
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = RockerBackground),
+            )
+        },
+    ) { padding ->
         Column(
             Modifier
-                .fillMaxWidth()
+                .fillMaxSize()
+                .padding(padding)
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 18.dp)
                 .padding(bottom = 36.dp),
         ) {
-            Text(
-                text = "SCAN SETTINGS",
-                style = MaterialTheme.typography.titleMedium,
-                color = RockerAccent,
-                fontWeight = FontWeight.Bold,
-            )
-            Spacer(Modifier.height(16.dp))
-
             RockerCard {
                 SectionLabel("Your config")
                 Spacer(Modifier.height(4.dp))

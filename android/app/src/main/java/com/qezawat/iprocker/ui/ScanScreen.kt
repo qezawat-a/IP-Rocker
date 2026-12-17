@@ -146,6 +146,7 @@ fun ScanScreen(viewModel: ScanViewModel = viewModel()) {
         }
     }
 
+    Box(Modifier.fillMaxSize()) {
     Scaffold(
         containerColor = RockerBackground,
         snackbarHost = { SnackbarHost(snackbarHost) },
@@ -290,12 +291,13 @@ fun ScanScreen(viewModel: ScanViewModel = viewModel()) {
     }
 
     if (showSettings) {
-        SettingsSheet(
+        SettingsScreen(
             settings = state.settings,
             onChange = viewModel::updateSettings,
             onImportFile = { importLauncher.launch("*/*") },
             onDismiss = { showSettings = false },
         )
+    }
     }
 
     state.selected?.let { selected ->
