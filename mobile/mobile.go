@@ -60,6 +60,7 @@ type ScanRequest struct {
 	sni           string
 	host          string
 	wsPath        string
+	wsFromConfig  bool
 	ports         string
 	minSpeedKBps  float64
 	requireWS     bool
@@ -144,6 +145,7 @@ func (r *ScanRequest) ApplyConfigURL(raw string) (string, error) {
 	}
 	if cfg.Path != "" {
 		r.wsPath = cfg.Path
+		r.wsFromConfig = true
 		// NOTE: we do NOT force RequireWebSocket from a path alone. The WS
 		// upgrade is answered by the origin (e.g. a Cloudflare Worker panel),
 		// not the edge, so a failed upgrade reflects the origin's capability —
@@ -302,8 +304,12 @@ func (r *ScanRequest) toOptions(listener ProgressListener) (scanner.Options, err
 	if r.strict {
 		crit = score.StrictCriteria()
 		// Strict cannot demand a WebSocket upgrade when no path was given:
-		// nothing is tested, so every address used to fail.
-		if strings.TrimSpace(r.wsPath) == "" {
+		// nothing is tested, so every address used to fail. A path taken from
+		// a config link also stays a soft signal: its upgrade is answered by
+		// the origin (e.g. a Worker panel), not the edge, so requiring it
+		// rejects every edge for Worker-fronted configs. The user must opt in
+		// explicitly with SetRequireWebSocket.
+		if strings.TrimSpace(r.wsPath) == "" || r.wsFromConfig {
 			crit.RequireWebSocket = false
 		}
 	}

@@ -89,6 +89,7 @@ func main() {
 	}
 
 	crit := score.DefaultCriteria()
+	wsFromConfig := false
 	if *strict {
 		crit = score.StrictCriteria()
 	}
@@ -140,7 +141,7 @@ func main() {
 		}
 		if cfg.Path != "" {
 			*wsPath = cfg.Path
-			*requireWS = true
+			wsFromConfig = true
 		}
 		if cfg.Port > 0 {
 			*port = cfg.Port
@@ -177,6 +178,12 @@ func main() {
 	}
 	if *only && len(extraCIDRs) == 0 {
 		fail(fmt.Errorf("-only-cidr needs at least one IP or CIDR from -cidr, -ips or a list file"))
+	}
+
+	// A config link's WebSocket path is answered by the origin, not the edge,
+	// so strict mode must not require the upgrade unless the user opted in.
+	if *strict && wsFromConfig && !*requireWS {
+		crit.RequireWebSocket = false
 	}
 
 	// Reparse after -config because a config link may pin a different port.

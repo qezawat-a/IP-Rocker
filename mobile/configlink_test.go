@@ -120,6 +120,55 @@ func TestApplyConfigURLUpdatesRequest(t *testing.T) {
 	}
 }
 
+// Strict mode must not demand a WebSocket upgrade just because a config link
+// contains a path. The upgrade is answered by the origin (e.g. a Worker
+// panel), not the edge, so requiring it rejects every edge for Worker-fronted
+// configs. The user can still opt in with SetRequireWebSocket.
+func TestStrictConfigLinkDoesNotRequireWebSocket(t *testing.T) {
+	link := "vless://f497ce9c-c6e8-4c5c-89df-e69faf4b4b7c@ed1.judgement.qzz.io:443" +
+		"?security=tls&type=ws&host=ed1.judgement.qzz.io&fp=chrome&sni=ed1.judgement.qzz.io" +
+		"&path=%2Ftype%2Fchat%2Fproxyip%3DProxyIP.FR.CMLiussss.net%3Fed%3D2560" +
+		"&fragment=3%2C1%2Ctlshello&encryption=none#edgetunnel"
+
+	req := NewScanRequest()
+	req.SetStrict(true)
+	if _, err := req.ApplyConfigURL(link); err != nil {
+		t.Fatalf("ApplyConfigURL returned error: %v", err)
+	}
+	if req.wsPath != "/type/chat/proxyip=ProxyIP.FR.CMLiussss.net?ed=2560" {
+		t.Fatalf("wsPath = %q", req.wsPath)
+	}
+	opts, err := req.toOptions(nil)
+	if err != nil {
+		t.Fatalf("toOptions returned error: %v", err)
+	}
+	if opts.Criteria.RequireWebSocket {
+		t.Error("strict config-link scan must not require a WebSocket upgrade")
+	}
+
+	req.SetRequireWebSocket(true)
+	opts, err = req.toOptions(nil)
+	if err != nil {
+		t.Fatalf("toOptions returned error: %v", err)
+	}
+	if !opts.Criteria.RequireWebSocket {
+		t.Error("explicit SetRequireWebSocket(true) must still require an upgrade")
+	}
+}
+
+func TestStrictManualPathStillRequiresWebSocket(t *testing.T) {
+	req := NewScanRequest()
+	req.SetStrict(true)
+	req.SetWebSocketPath("/ws")
+	opts, err := req.toOptions(nil)
+	if err != nil {
+		t.Fatalf("toOptions returned error: %v", err)
+	}
+	if !opts.Criteria.RequireWebSocket {
+		t.Error("strict mode should require WebSocket for a manual path")
+	}
+}
+
 func TestRejectsGarbage(t *testing.T) {
 	for _, in := range []string{"", "   ", "http://example.com", "ss://abc@1.2.3.4:443"} {
 		if _, err := ParseConfigLink(in); err == nil {
