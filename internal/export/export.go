@@ -126,17 +126,28 @@ func ClashYAML(t Template, eps []Endpoint) string {
 		name := t.nodeName(e.IP, i)
 		fmt.Fprintf(&b, "  - name: %q\n", name)
 		fmt.Fprintf(&b, "    type: vless\n")
-		fmt.Fprintf(&b, "    server: %s\n", e.IP)
+		// An IPv6 literal must be quoted: unquoted colons are legal YAML in
+		// a plain scalar only without following spaces, which is fragile
+		// across Clash parsers. IPv4 stays bare for readability.
+		if strings.Contains(e.IP, ":") {
+			fmt.Fprintf(&b, "    server: %q\n", e.IP)
+		} else {
+			fmt.Fprintf(&b, "    server: %s\n", e.IP)
+		}
 		fmt.Fprintf(&b, "    port: %d\n", e.Port)
 		fmt.Fprintf(&b, "    uuid: %s\n", t.uuid())
 		fmt.Fprintf(&b, "    network: %s\n", net)
 		if net == "ws" {
 			fmt.Fprintf(&b, "    ws-opts:\n")
 			fmt.Fprintf(&b, "      path: %q\n", t.Path)
-			fmt.Fprintf(&b, "      headers:\n")
-			fmt.Fprintf(&b, "        Host: %s\n", t.hostOrSNI())
+			if h := t.hostOrSNI(); h != "" {
+				fmt.Fprintf(&b, "      headers:\n")
+				fmt.Fprintf(&b, "        Host: %s\n", h)
+			}
 		}
-		fmt.Fprintf(&b, "    servername: %s\n", t.SNI)
+		if t.SNI != "" {
+			fmt.Fprintf(&b, "    servername: %s\n", t.SNI)
+		}
 		fmt.Fprintf(&b, "    tls: %v\n", t.TLS)
 		fmt.Fprintf(&b, "    udp: true\n")
 	}

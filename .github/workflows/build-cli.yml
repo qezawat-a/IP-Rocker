@@ -80,11 +80,13 @@ jobs:
         shell: bash
         run: |
           mkdir -p release-artifacts
+          # Accept "v1.2.3" (tag name) or "1.2.3"; artifacts use the bare form.
+          VERSION="${VERSION#v}"
           commit="$(git rev-parse --short HEAD)"
           build_date="$(date -u +%F)"
           output="release-artifacts/IP-ROCKER-${VERSION}-cli-${{ matrix.asset }}${{ matrix.extension }}"
           go build -trimpath \
-            -ldflags "-s -w -X main.version=${VERSION}" \
+            -ldflags "-s -w -X main.version=${VERSION} -X main.commit=${commit} -X main.buildDate=${build_date}" \
             -o "$output" ./cmd/iprocker
       - uses: actions/upload-artifact@v4
         with:

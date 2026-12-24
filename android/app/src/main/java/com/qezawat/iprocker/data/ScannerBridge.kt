@@ -74,6 +74,7 @@ class ScannerBridge {
         // A speed floor is only meaningful when a download sample is taken.
         req.setMinSpeedKBps(if (settings.speedTest) settings.minSpeedKBps else 0.0)
         req.setStrict(settings.strict)
+        req.setReputation(settings.reputation)
         req.setTopN(settings.topN)
         req.setExportMode(settings.exportMode)
         req.setImportMode(settings.importMode)

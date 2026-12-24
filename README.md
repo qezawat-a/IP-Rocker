@@ -60,14 +60,18 @@ so penalising it would rank all candidates equally badly and destroy the signal.
 
 ## Reputation data
 
-Reputation lookups are off by default; turn them on with `-reputation` (CLI)
-or in the app's settings. Provider: [ipapi.is](https://ipapi.is). It accepts **100 addresses per POST with
-no API key**, which is what makes reputation filtering practical inside a
-scanner — a full scan's worth of hits is rated in a handful of requests.
+Reputation lookups are opt-in on the CLI (`-reputation`) and on by default in
+the Android app and terminal UI (Settings → Reputation check to turn them
+off). Provider: [ipwho.is](https://ipwho.is) — one keyless lookup per surviving
+address, with backoff retries on HTTP 429, run at low concurrency so a full
+scan's worth of hits is rated without hammering the free endpoint. (An earlier
+README described a bulk POST provider that was never implemented; the code has
+always used per-address ipwho.is lookups.)
 
-An address that could not be rated is **never** reported as clean. A provider
-outage degrades results to measurement-only and says so, rather than silently
-passing risky addresses.
+An address that could not be rated is **never** reported as clean: it carries
+a "reputation unverified" note, and if the provider is unreachable the report
+says results are not verified clean instead of silently passing risky
+addresses.
 
 ## Install
 
@@ -77,12 +81,15 @@ Grab the APK from the [releases page](https://github.com/qezawat-a/IP-Rocker/rel
 
 | File | Use |
 |---|---|
-| `IP-ROCKER-<version>-universal.apk` | Any device (largest) |
-| `IP-ROCKER-<version>-arm64-v8a.apk` | Modern 64-bit phones |
-| `IP-ROCKER-<version>-armeabi-v7a.apk` | Older 32-bit phones |
+| `IP-ROCKER-<version>-android-universal.apk` | Any device (largest) |
+| `IP-ROCKER-<version>-android-arm64-v8a.apk` | Modern 64-bit phones |
+| `IP-ROCKER-<version>-android-armeabi-v7a.apk` | Older 32-bit phones |
+| `IP-ROCKER-<version>-android-x86_64.apk` | Emulators / x86 tablets |
+| `IP-ROCKER-<version>-android-release.aab` | Android App Bundle, for Play Store upload |
 
-Enable "install from unknown sources" if prompted. The app needs only the
-`INTERNET` permission; nothing is stored off-device and there is no account.
+Enable "install from unknown sources" if prompted. The app requests network
+access plus the foreground-service/notification/wake-lock permissions a
+background scan needs; nothing is stored off-device and there is no account.
 
 ### CLI
 
@@ -90,6 +97,7 @@ Download a binary from the releases page, or build it:
 
 ```bash
 go build -o iprocker ./cmd/iprocker
+# or: make build   (version-stamped; outputs ./iprocker)
 ```
 
 ## Usage
@@ -121,16 +129,21 @@ go build -o iprocker ./cmd/iprocker
 Sample output:
 
 ```
-Probed 216 addresses in 36.93s — 23 answered, 22 usable
+Probed 420 addresses in 19.872s — 335 answered, 30 usable
 
-IP               SCORE  LATENCY  JITTER   DOWNLOAD  COLO   RISK     STATUS
-----------------------------------------------------------------------------
-104.25.228.176   71.3   742ms    21ms     360 KB/s  FRA    6%       🟢 stable
-104.25.36.47     70.0   796ms    40ms     313 KB/s  FRA    6%       🟢 stable
-104.21.146.166   61.3   770ms    0ms      281 KB/s  FRA    2%       🟢 stable
+IP                                       PORT   SCORE  LATENCY  JITTER   DOWNLOAD  COLO   STATUS
+-------------------------------------------------------------------------------------------------------------
+2606:4700:7::681b:a850                   443    63.0   1214ms   0ms      -         FRA
+172.64.117.194                           443    59.5   1394ms   0ms      -         FRA
 
-Best: 104.25.228.176:443 — score 71.3, 🟢 clean risk 5.7%, United States San Francisco
+Best: [2606:4700:7::681b:a850]:443 — score 63.0
 ```
+
+IPv6 endpoints are always written bracketed (`[addr]:port`) in output and
+exports, so they paste back into a list or client unchanged. If your network
+has no IPv6 route, an IPv6 scan says so up front (one preflight dial) and
+continues with IPv4 instead of burning the whole budget on timeouts — your
+own IPv6 ranges are still tried.
 
 ### Flags
 
@@ -146,6 +159,7 @@ Best: 104.25.228.176:443 — score 71.3, 🟢 clean risk 5.7%, United States San
 | `-timeout` | 6s | Per-attempt timeout |
 | `-hold` | 3s | Idle hold duration; `0` disables the reset check |
 | `-download` | 1048576 | Download sample bytes; `0` disables |
+| `-min-speed` | 0 | Reject addresses slower than this many KB/s (needs a download sample) |
 | `-upload` | 0 | Upload sample bytes; `0` disables |
 | `-long-test` / `-long-test-ms` | false / 15000 | Sustained test on the top survivors |
 | `-ws-path` | | WebSocket path to verify |
@@ -178,6 +192,13 @@ addresses are skipped with a warning.
   `ctrl+o` loads `ips.txt`.
 - **Android:** Settings → Custom ranges → *Import file*, or paste the list.
 
+Ranges added on top of the built-in Cloudflare blocks (without `-only-cidr` /
+"Only these ranges") get a guaranteed 25% share of the probe budget, each entry
+equally likely — a pasted single address is always actually probed, including
+IPv6 addresses the Android app seeds from DNS `AAAA` records when the IPv6
+toggle is on. (Previously such entries were mixed into size-weighted pools and
+a pasted IPv6 `/128` was drawn ~never.)
+
 Exports write IPv6 as `[addr]:port`, so a saved list can be imported again.
 
 ## A note on REALITY
@@ -196,9 +217,15 @@ export ANDROID_NDK_HOME=$ANDROID_HOME/ndk/<version>
 
 ./android/build_aar.sh            # Go core -> android/app/libs/iprocker.aar
 cd android && ./gradlew :app:assembleDebug
+# Release APKs (per-ABI + universal) and the Play bundle:
+cd android && ./gradlew :app:assembleRelease :app:bundleRelease
 ```
 
-### Signed release APKs in CI
+`versionCode` is derived from the version in CI (`major*10000 + minor*100 +
+patch`, so every release upgrades cleanly over the previous one); local builds
+fall back to the git commit count.
+
+### Signed release APKs and AAB in CI
 
 `.github/workflows/release.yml` builds signed APKs when four repository secrets
 are present. Without them it still produces installable debug-signed APKs, so a
@@ -232,7 +259,7 @@ be installed as an update over existing ones.
 cmd/iprocker/          CLI
 internal/cfranges/     Weighted Cloudflare range generation, neighbour expansion
 internal/probe/        TLS, trace, hold, transfer and WebSocket measurement
-internal/reputation/   Bulk reputation client, risk scoring, verdicts
+internal/reputation/   Per-address reputation client, risk scoring, verdicts
 internal/score/        Composite ranking
 internal/scanner/      Phase orchestration
 mobile/                gomobile bindings and config-link parsing

@@ -27,7 +27,15 @@ import (
 	"github.com/Qezawat/IP-ROCKER/mobile"
 )
 
-var version = "dev"
+// Stamped at build time via -ldflags "-X main.version=... -X main.commit=...
+// -X main.buildDate=...". Every build system (CI workflows, Makefile,
+// goreleaser) targets these names; stamping a different package silently
+// produced binaries that reported "dev" forever.
+var (
+	version   = "dev"
+	commit    = "none"
+	buildDate = "unknown"
+)
 
 func main() {
 	var (
@@ -69,8 +77,14 @@ func main() {
 	flag.Parse()
 
 	if *showVersion {
-		fmt.Println("iprocker", version)
+		fmt.Printf("iprocker %s (commit %s, built %s)\n", version, commit, buildDate)
 		return
+	}
+
+	switch *format {
+	case "raw", "clash", "singbox", "base64":
+	default:
+		fail(fmt.Errorf("-format must be raw, clash, singbox or base64, not %q", *format))
 	}
 
 	// With no flags on a real terminal, the interactive interface is what the
@@ -167,7 +181,7 @@ func main() {
 	}
 	files = append(files, flag.Args()...)
 	for _, f := range files {
-		fileCIDRs, err := loadIPList(f)
+		fileCIDRs, err := loadIPList(f, *quiet)
 		if err != nil {
 			fail(fmt.Errorf("loading %s: %w", f, err))
 		}
@@ -315,18 +329,15 @@ func transportOf(wsPath string) string {
 	return "tcp"
 }
 
-// loadIPList reads a text file containing one IP or CIDR per line. Blank lines
-// and lines starting with # are ignored. It is the file-based equivalent of
-// the -cidr flag, allowing the user to pass ips.txt or ranges.txt directly.
 // loadIPList reads a list file leniently: IPv4 and IPv6, bare or CIDR,
 // bracketed or with a :port, one per line or separated by commas or spaces.
 // Lines that are not addresses are reported on stderr and skipped.
-func loadIPList(path string) ([]string, error) {
+func loadIPList(path string, quiet bool) ([]string, error) {
 	res, err := cfranges.LoadIPsFile(path)
 	if err != nil {
 		return nil, err
 	}
-	if len(res.Skipped) > 0 {
+	if len(res.Skipped) > 0 && !quiet {
 		show := res.Skipped
 		if len(show) > 3 {
 			show = show[:3]
@@ -342,31 +353,48 @@ func printReport(r *scanner.Report, top int) {
 	fmt.Printf("\nProbed %d addresses in %s — %d answered, %d usable\n\n",
 		r.Tested, r.Duration.Round(time.Millisecond), r.Hits, len(clean))
 
+	limit := top
+	if limit <= 0 {
+		limit = len(clean)
+	}
+
 	if len(clean) == 0 {
 		fmt.Println("No usable addresses. Best attempts and why they failed:")
+		// Candidates is the Phase 2 shortlist (healthy only when -top is set),
+		// so it is empty exactly when this list is needed. Answered holds
+		// every address that responded, ranked.
 		shown := 0
-		for _, c := range r.Candidates {
-			if shown >= top {
+		for _, c := range r.Answered {
+			if shown >= limit && limit > 0 {
 				break
 			}
 			reason := "no response"
 			if len(c.Notes) > 0 {
 				reason = c.Notes[0]
 			}
-			fmt.Printf("  %-16s %s\n", c.IP, reason)
+			fmt.Printf("  %s %s\n", net.JoinHostPort(c.IP, strconv.Itoa(c.Port)), reason)
 			shown++
 		}
 		return
 	}
 
 	// The port column matters once several ports are probed: the same address
-	// can appear more than once with different results per port.
-	fmt.Printf("%-16s %-6s %-6s %-8s %-8s %-9s %-6s %s\n",
+	// can appear more than once with different results per port. The IP
+	// column widens for IPv6 so the columns stay aligned.
+	ipW := 16
+	for _, c := range clean {
+		if strings.Contains(c.IP, ":") {
+			ipW = 40
+			break
+		}
+	}
+	ipFmt := "%-" + strconv.Itoa(ipW) + "s"
+	fmt.Printf(ipFmt+" %-6s %-6s %-8s %-8s %-9s %-6s %s\n",
 		"IP", "PORT", "SCORE", "LATENCY", "JITTER", "DOWNLOAD", "COLO", "STATUS")
-	fmt.Println(strings.Repeat("-", 85))
+	fmt.Println(strings.Repeat("-", 85+ipW-16))
 
 	for i, c := range clean {
-		if i >= top {
+		if i >= limit {
 			break
 		}
 		dl := "-"
@@ -380,7 +408,7 @@ func printReport(r *scanner.Report, top int) {
 		if c.WSOk {
 			flags += " ws"
 		}
-		fmt.Printf("%-16s %-6d %-6.1f %-8s %-8s %-9s %-6s %s\n",
+		fmt.Printf(ipFmt+" %-6d %-6.1f %-8s %-8s %-9s %-6s %s\n",
 			c.IP,
 			c.Port,
 			c.Total,
@@ -393,7 +421,9 @@ func printReport(r *scanner.Report, top int) {
 	}
 
 	best := clean[0]
-	fmt.Printf("\nBest: %s:%d — score %.1f", best.IP, best.Port, best.Total)
+	// JoinHostPort brackets IPv6; a bare "%s:%d" produced an ambiguous
+	// "2606:4700::1:443" that pastes back as a different address.
+	fmt.Printf("\nBest: %s — score %.1f", net.JoinHostPort(best.IP, strconv.Itoa(best.Port)), best.Total)
 	fmt.Println()
 }
 
@@ -402,14 +432,16 @@ func writeJSON(path string, r *scanner.Report) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	enc := json.NewEncoder(f)
 	enc.SetIndent("", "  ")
 	return enc.Encode(map[string]any{
-		"tested":      r.Tested,
-		"hits":        r.Hits,
-		"duration_ms": r.Duration.Milliseconds(),
-		"candidates":  r.Candidates,
+		"tested":           r.Tested,
+		"hits":             r.Hits,
+		"duration_ms":      r.Duration.Milliseconds(),
+		"candidates":       r.Candidates,
+		"answered":         r.Answered,
+		"reputation_error": r.ReputationError,
 	})
 }
 

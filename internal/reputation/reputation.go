@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -110,16 +111,25 @@ func Lookup(ctx context.Context, ip string) *Info {
 }
 
 func lookupOnce(ctx context.Context, ip string) *Info {
+	// Validate before building the URL: the address goes into the path
+	// verbatim (colons in an IPv6 literal are legal there and ipwho.is
+	// accepts them), so anything that is not an IP must never reach it.
+	if net.ParseIP(ip) == nil {
+		return &Info{Err: fmt.Sprintf("not an IP address: %q", ip)}
+	}
 	url := "https://ipwho.is/" + ip
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return &Info{Err: "provider request failed: " + err.Error()}
 	}
+	// Some deployments of the free endpoint reject Go's default user agent.
+	req.Header.Set("User-Agent", "IP-ROCKER/1.0 (+reputation lookup)")
+	req.Header.Set("Accept", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
 		return &Info{Err: "reputation provider unreachable: " + err.Error()}
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return &Info{Err: fmt.Sprintf("reputation provider returned HTTP %d", resp.StatusCode)}
 	}
@@ -140,7 +150,9 @@ func lookupOnce(ctx context.Context, ip string) *Info {
 		City:        r.City,
 		Org:         r.Connection.Org,
 		CompanyName: r.Connection.Org,
-		ASN:         fmt.Sprintf("AS%d", r.Connection.ASN),
+	}
+	if r.Connection.ASN != 0 {
+		info.ASN = fmt.Sprintf("AS%d", r.Connection.ASN)
 	}
 	orgISP := strings.ToLower(r.Connection.Org + " " + r.Connection.ISP)
 	t := strings.ToLower(r.Connection.Type)

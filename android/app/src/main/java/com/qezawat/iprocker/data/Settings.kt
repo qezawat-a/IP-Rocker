@@ -45,6 +45,8 @@ data class ScanSettings(
     val longTest: Boolean = false,
     val longTestMs: Int = 15000,
     val strict: Boolean = false,
+    /** Look up IP reputation (proxy/VPN/Tor flags) for surviving addresses. */
+    val reputation: Boolean = true,
     val configLink: String = "",
     val sni: String = "",
     val host: String = "",
@@ -191,6 +193,7 @@ class SettingsRepository(private val context: Context) {
             longTest = p[Keys.LONG_TEST] ?: d.longTest,
             longTestMs = p[Keys.LONG_TEST_MS] ?: d.longTestMs,
             strict = p[Keys.STRICT] ?: d.strict,
+            reputation = p[Keys.REPUTATION] ?: d.reputation,
             configLink = p[Keys.CONFIG_LINK] ?: d.configLink,
             sni = p[Keys.SNI] ?: d.sni,
             host = p[Keys.HOST] ?: d.host,
@@ -225,6 +228,7 @@ class SettingsRepository(private val context: Context) {
             p[Keys.LONG_TEST] = s.longTest
             p[Keys.LONG_TEST_MS] = s.longTestMs
             p[Keys.STRICT] = s.strict
+            p[Keys.REPUTATION] = s.reputation
             p[Keys.CONFIG_LINK] = s.configLink
             p[Keys.SNI] = s.sni
             p[Keys.HOST] = s.host
@@ -258,6 +262,7 @@ class SettingsRepository(private val context: Context) {
         val LONG_TEST = booleanPreferencesKey("long_test")
         val LONG_TEST_MS = intPreferencesKey("long_test_ms")
         val STRICT = booleanPreferencesKey("strict")
+        val REPUTATION = booleanPreferencesKey("reputation")
         val CONFIG_LINK = stringPreferencesKey("config_link")
         val SNI = stringPreferencesKey("sni")
         val HOST = stringPreferencesKey("host")

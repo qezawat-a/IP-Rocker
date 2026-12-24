@@ -269,6 +269,39 @@ func TestParseCustomListLenientFormats(t *testing.T) {
 	}
 }
 
+// Regression: in "add custom on top of built-in" mode a pasted single
+// address must actually be drawn. It used to be mixed into pools whose
+// weights scale with block size (IPv4) or shrink with prefix length
+// (an IPv6 /128 weighed 1/65536), so a pasted IPv6 address — or an Android
+// DNS-seeded IPv6 address — was drawn zero times in 200,000 draws.
+func TestExtraSinglesAreDrawnInMixedMode(t *testing.T) {
+	src, err := NewSource(Options{
+		IPv4: true, IPv6: true, Seed: 42,
+		ExtraCIDRs: []string{"2606:4700::6810:84e5/128", "1.2.3.4/32"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v6single, v4single int
+	for i := 0; i < 20000; i++ {
+		switch src.Random().String() {
+		case "2606:4700::6810:84e5":
+			v6single++
+		case "1.2.3.4":
+			v4single++
+		}
+	}
+	if v6single == 0 {
+		t.Error("pasted IPv6 single was never drawn in mixed mode")
+	}
+	if v4single == 0 {
+		t.Error("pasted IPv4 single was never drawn in mixed mode")
+	}
+	if !src.HasIPv4() || !src.HasIPv6() {
+		t.Error("HasIPv4/HasIPv6 should report both families present")
+	}
+}
+
 func TestOnlyCustomIPv6Source(t *testing.T) {
 	ranges, err := ParseCustomList("2606:4700:3033::6815:3e1\n2606:4700::6810:84e5")
 	if err != nil {

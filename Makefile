@@ -1,16 +1,15 @@
-BINARY     := ip-rocker
-MODULE     := github.com/aqezawat-collab/ip-rocker
+BINARY     := iprocker
 CMD        := ./cmd/iprocker
-VERSION    := $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
+VERSION    := $(shell git describe --tags --always --dirty 2>/dev/null | sed -e 's/^v\.//' -e 's/^v//' || echo "dev")
 COMMIT     := $(shell git rev-parse --short HEAD 2>/dev/null || echo "none")
 BUILD_DATE := $(shell date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo "unknown")
-BUILT_BY   := make
 
+# Version variables live in package main (cmd/iprocker); stamping any other
+# package silently no-ops, which is how builds used to report "dev" forever.
 LDFLAGS := -s -w \
-	-X $(MODULE)/pkg/version.Version=$(VERSION) \
-	-X $(MODULE)/pkg/version.Commit=$(COMMIT) \
-	-X $(MODULE)/pkg/version.BuildDate=$(BUILD_DATE) \
-	-X $(MODULE)/pkg/version.BuiltBy=$(BUILT_BY)
+	-X main.version=$(VERSION) \
+	-X main.commit=$(COMMIT) \
+	-X main.buildDate=$(BUILD_DATE)
 
 GOFLAGS := -trimpath
 

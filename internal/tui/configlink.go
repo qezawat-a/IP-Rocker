@@ -26,9 +26,11 @@ func probeConfigFromLink(raw string, base probe.Config) (probe.Config, error) {
 	}
 	if cfg.Path != "" {
 		base.WebSocketPath = cfg.Path
-		// A config that rides WebSocket is worthless on an edge that refuses the
-		// upgrade, so verifying it stops being optional.
-		base.RequireWebSocket = true
+		// Deliberately NOT forcing RequireWebSocket here, matching the CLI
+		// (-require-ws is opt-in) and the mobile bridge: the upgrade is
+		// answered by the origin (e.g. a Cloudflare Worker panel), not the
+		// edge, so requiring it from a path alone rejected every edge for
+		// Worker-fronted configs. startScan decides from the criteria.
 	}
 	if cfg.Port > 0 {
 		base.Port = cfg.Port

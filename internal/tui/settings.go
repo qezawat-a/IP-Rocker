@@ -219,10 +219,10 @@ func (s settings) customRangeCount() int {
 // rangesSummary is the pill text for the list row: a count, not the entries,
 // because the entries can be arbitrarily long and the pill has to fit a phone.
 func (s settings) rangesSummary() string {
-	switch n := s.customRangeCount(); {
-	case n == 0:
+	switch n := s.customRangeCount(); n {
+	case 0:
 		return "none yet — press c"
-	case n == 1:
+	case 1:
 		return "1 range"
 	default:
 		return fmt.Sprintf("%d ranges", n)

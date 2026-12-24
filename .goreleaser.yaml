@@ -15,12 +15,13 @@ builds:
       - CGO_ENABLED=0
     flags:
       - -trimpath
+    # Version variables live in package main; stamping a stale module path
+    # (the previous aqezawat-collab/ip-rocker/pkg/version) silently no-opped.
     ldflags:
       - -s -w
-      - -X github.com/aqezawat-collab/ip-rocker/pkg/version.Version={{.Version}}
-      - -X github.com/aqezawat-collab/ip-rocker/pkg/version.Commit={{.Commit}}
-      - -X github.com/aqezawat-collab/ip-rocker/pkg/version.BuildDate={{.Date}}
-      - -X github.com/aqezawat-collab/ip-rocker/pkg/version.BuiltBy=goreleaser
+      - -X main.version={{.Version}}
+      - -X main.commit={{.Commit}}
+      - -X main.buildDate={{.Date}}
     goos:
       - linux
       - windows
@@ -28,9 +29,6 @@ builds:
     goarch:
       - amd64
       - arm64
-    ignore:
-      - goos: windows
-        goarch: arm64
 
 archives:
   - id: iprocker
@@ -80,8 +78,8 @@ changelog:
 
 release:
   github:
-    owner: aqezawat-collab
-    name: ip-rocker
+    owner: qezawat-a
+    name: IP-Rocker
   draft: false
   prerelease: auto
   name_template: "{{.ProjectName}} v{{.Version}}"
@@ -89,14 +87,6 @@ release:
 sboms:
   - artifacts: archive
 
-signs:
-  - cmd: cosign
-    certificate: "${artifact}.pem"
-    args:
-      - sign-blob
-      - "--output-certificate=${certificate}"
-      - "--output-signature=${signature}"
-      - "${artifact}"
-      - "--yes"
-    artifacts: checksum
-    output: true
+# cosign signing was removed: keyless sign-blob needs an OIDC id-token,
+# which no workflow here grants, so `make release` only ever failed at the
+# signing step. Re-add once a goreleaser workflow with id-token: write exists.

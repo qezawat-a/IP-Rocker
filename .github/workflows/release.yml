@@ -51,15 +51,25 @@ jobs:
         working-directory: release-assets
         shell: bash
         run: sha256sum * > SHA256SUMS.txt
+      - name: Resolve release tag
+        id: relmeta
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          # Dispatch passes a bare version ("1.5.0"); a tag push gives the
+          # ref name ("v1.5.0"). Normalize to exactly one leading "v" —
+          # the previous inline format('v.{0}', ...) produced "v.1.5.0".
+          v="${INPUT_VERSION:-$GITHUB_REF_NAME}"
+          v="${v#v}"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "tag=v$v" >> "$GITHUB_OUTPUT"
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          # Resolve the tag inline (no sibling-job output) so a re-run of only
-          # this job still computes a valid tag_name. Dispatch passes version
-          # without the v; a pushed tag falls back to github.ref_name.
-          tag_name: ${{ inputs.version && format('v.{0}', inputs.version) || github.ref_name }}
+          tag_name: ${{ steps.relmeta.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          name: IP-ROCKER ${{ inputs.version && format('v.{0}', inputs.version) || github.ref_name }}
+          name: IP-ROCKER ${{ steps.relmeta.outputs.tag }}
           generate_release_notes: true
           allowUpdates: true
           fail_on_unmatched_files: true

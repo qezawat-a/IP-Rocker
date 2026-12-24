@@ -232,6 +232,22 @@ func (s *Scanner) Run(ctx context.Context) (*Report, error) {
 		return nil, err
 	}
 
+	// Built-in IPv6 synthesis is pointless on a network with no IPv6 route:
+	// every such probe would burn a full dial timeout and could never
+	// answer, which reads to the user as "IPv6 never works". One short
+	// preflight dial to a well-known Cloudflare IPv6 address tells us
+	// which situation we are in. OnlyExtra scopes are exempt — the user
+	// listed those ranges explicitly, so they are always tried.
+	if s.opts.Ranges.IPv6 && !s.opts.Ranges.OnlyExtra && ctx.Err() == nil {
+		if !ipv6Reachable(ctx) {
+			s.report(Progress{Message: "IPv6 is not reachable on this network (no IPv6 route to Cloudflare), " +
+				"so built-in IPv6 addresses are skipped. IPv4 scanning continues; your own IPv6 ranges, if any, are still tried."})
+			if src.HasIPv4() {
+				src.DisableIPv6()
+			}
+		}
+	}
+
 	// A scan of only a short custom list (a few pasted IPs, an ips.txt) holds
 	// fewer addresses than the requested count. Cap the count at the list's
 	// size so the progress bar reaches 100% and the sweep ends as soon as
@@ -580,6 +596,23 @@ func (s *Scanner) probeStream(ctx context.Context, src <-chan net.IP, probeCfg p
 
 	wg.Wait()
 	return hits
+}
+
+// ipv6Reachable reports whether a bare TCP dial to a well-known Cloudflare
+// IPv6 edge address completes. cloudflare.com's address is used because it is
+// assigned and answering wherever IPv6 routing to Cloudflare exists; the dial
+// is deliberately just TCP (no TLS), so a filtering middlebox that resets
+// later stages does not masquerade as "no route".
+func ipv6Reachable(ctx context.Context) bool {
+	dialCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	d := net.Dialer{Timeout: 2 * time.Second}
+	conn, err := d.DialContext(dialCtx, "tcp6", "[2606:4700::6810:84e5]:443")
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
 }
 
 func (s *Scanner) report(p Progress) {

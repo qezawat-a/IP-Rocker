@@ -90,6 +90,18 @@ func TestClashYAML(t *testing.T) {
 	}
 }
 
+func TestClashYAMLIPv6ServerIsQuoted(t *testing.T) {
+	out := ClashYAML(testTemplate(), []Endpoint{{IP: "2606:4700::6810:84e5", Port: 443}})
+	if !strings.Contains(out, "server: \"2606:4700::6810:84e5\"") {
+		t.Errorf("IPv6 server must be quoted in Clash YAML:\n%s", out)
+	}
+	// An empty SNI must not emit a null servername line.
+	bare := ClashYAML(Template{Name: "t", UUID: "u", TLS: true}, []Endpoint{{IP: "1.2.3.4", Port: 443}})
+	if strings.Contains(bare, "servername:") {
+		t.Errorf("empty SNI produced a servername line:\n%s", bare)
+	}
+}
+
 func TestSingboxJSON(t *testing.T) {
 	out := SingboxJSON(testTemplate(), sampleEndpoints)
 	var doc struct {

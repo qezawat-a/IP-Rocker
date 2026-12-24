@@ -143,6 +143,23 @@ func (p *pool) pick(rng *rand.Rand) int {
 // Source generates candidate addresses from a weighted block set.
 type Source struct {
 	v4, v6 pool
+	// extraV4/extraV6 hold the caller's own ranges when they are added on top
+	// of (not instead of) the built-in blocks. They are kept in separate pools
+	// so they can be given a guaranteed share of draws: mixing a pasted /32 or
+	// /128 into pools whose weights scale with block size (or, for IPv6
+	// singles, shrink to 1/65536) made such entries effectively undrawable —
+	// a pasted IPv6 address, or an Android DNS-seeded IPv6 address, was drawn
+	// zero times in 200k draws while the built-in ranges were scanned.
+	extraV4, extraV6 pool
+	// extraShare is the fraction of draws taken from the extra pools when both
+	// built-in and extra ranges are present.
+	extraShare float64
+	onlyExtra  bool
+	// v6Disabled drops the built-in IPv6 pool from draws. The scanner sets it
+	// when a preflight dial shows this network has no IPv6 route, so half the
+	// probe budget is not burned on timeouts. Extra IPv6 ranges are explicit
+	// user input and are still drawn.
+	v6Disabled bool
 	// v6Share is the fraction of draws taken from the IPv6 pool when both
 	// families are enabled.
 	v6Share float64
@@ -161,11 +178,17 @@ type Options struct {
 	// V6Share is the fraction of candidates drawn from IPv6 when both families
 	// are on. Zero means 0.5.
 	V6Share float64
-	// ExtraCIDRs are added to the pool with neutral weight.
+	// ExtraCIDRs are the caller's own ranges. With OnlyExtra they are the
+	// whole scope; without it they are added on top of the built-in blocks
+	// and given a guaranteed share of the draws (see ExtraShare), with each
+	// entry equally likely and addresses drawn uniformly inside it.
 	ExtraCIDRs []string
 	// OnlyExtra treats ExtraCIDRs as the entire scan scope, ignoring the
 	// built-in Cloudflare blocks.
 	OnlyExtra bool
+	// ExtraShare is the fraction of draws taken from ExtraCIDRs when they are
+	// added on top of the built-in blocks. Zero means 0.25.
+	ExtraShare float64
 	// SkipDirty drops addresses that fall inside KnownDirtySubnets.
 	SkipDirty bool
 	// Seed makes generation reproducible when non-zero.
@@ -358,9 +381,15 @@ func NewSource(opts Options) (*Source, error) {
 	if seed == 0 {
 		seed = rand.Int63()
 	}
-	s := &Source{rng: rand.New(rand.NewSource(seed)), v6Share: opts.V6Share}
+	s := &Source{rng: rand.New(rand.NewSource(seed)), v6Share: opts.V6Share, extraShare: opts.ExtraShare, onlyExtra: opts.OnlyExtra}
 	if s.v6Share <= 0 || s.v6Share >= 1 {
 		s.v6Share = 0.5
+	}
+	if s.extraShare <= 0 {
+		s.extraShare = 0.25
+	}
+	if s.extraShare > 1 {
+		s.extraShare = 1
 	}
 
 	parse := func(c string) (*net.IPNet, error) {
@@ -410,29 +439,34 @@ func NewSource(opts Options) (*Source, error) {
 		if err != nil {
 			return nil, err
 		}
+		// Each extra entry carries equal weight and addresses are drawn
+		// uniformly inside it. Size-proportional weighting is right for the
+		// built-in blocks above, but for a user's own list it buries a
+		// pasted single address (weight 1 against ~1.3M of built-in IPv4
+		// weight, or 1/65536 for an IPv6 /128) under the built-in ranges,
+		// so the entry the user explicitly asked for was never probed.
 		if n.IP.To4() != nil {
-			s.v4.add(n, sized(n, 1), false)
+			if opts.OnlyExtra {
+				s.v4.add(n, 1, false)
+			} else {
+				s.extraV4.add(n, 1, false)
+			}
 			continue
 		}
-		// A custom IPv6 range is drawn uniformly. Give it a weight that
-		// competes with the built-in prefixes instead of drowning them out
-		// (a /48 is 2^80 addresses).
-		ones, _ := n.Mask.Size()
-		w := 1.0
-		if ones >= 112 {
-			w = pow2(128-ones) / 65536
+		if opts.OnlyExtra {
+			s.v6.add(n, 1, false)
+		} else {
+			s.extraV6.add(n, 1, false)
 		}
-		s.v6.add(n, w, false)
 	}
-	if s.v4.empty() && s.v6.empty() {
+	if s.v4.empty() && s.v6.empty() && s.extraV4.empty() && s.extraV6.empty() {
 		return nil, fmt.Errorf("no ranges selected")
 	}
 	s.embedV4.finish()
-	if !s.v4.empty() {
-		s.v4.finish()
-	}
-	if !s.v6.empty() {
-		s.v6.finish()
+	for _, p := range []*pool{&s.v4, &s.v6, &s.extraV4, &s.extraV6} {
+		if !p.empty() {
+			p.finish()
+		}
 	}
 
 	if opts.SkipDirty {
@@ -448,8 +482,23 @@ func NewSource(opts Options) (*Source, error) {
 // Nets exposes the loaded scan ranges.
 func (s *Source) Nets() []*net.IPNet {
 	out := append([]*net.IPNet{}, s.v4.nets...)
-	return append(out, s.v6.nets...)
+	out = append(out, s.v6.nets...)
+	out = append(out, s.extraV4.nets...)
+	return append(out, s.extraV6.nets...)
 }
+
+// HasIPv4 reports whether any IPv4 range (built-in or extra) can be drawn.
+func (s *Source) HasIPv4() bool { return !s.v4.empty() || !s.extraV4.empty() }
+
+// HasIPv6 reports whether any IPv6 range (built-in or extra) can be drawn.
+func (s *Source) HasIPv6() bool { return !s.v6.empty() || !s.extraV6.empty() }
+
+// DisableIPv6 drops the built-in IPv6 prefixes from future draws. Call it
+// before streaming starts (single-threaded, like Random's other callers):
+// the scanner does so when a preflight dial shows the network has no IPv6
+// route, instead of spending half the probe budget on dial timeouts that
+// can never succeed. Extra IPv6 ranges are unaffected.
+func (s *Source) DisableIPv6() { s.v6Disabled = true }
 
 // IsDirty reports whether ip falls inside a known-polluted subnet.
 func (s *Source) IsDirty(ip net.IP) bool {
@@ -463,10 +512,37 @@ func (s *Source) IsDirty(ip net.IP) bool {
 
 // draw returns one candidate, which may be dirty.
 func (s *Source) draw() net.IP {
-	useV6 := !s.v6.empty() && (s.v4.empty() || s.rng.Float64() < s.v6Share)
+	// The caller's own ranges get their guaranteed share first, so a pasted
+	// address or a DNS-seeded IPv6 address is actually probed even though
+	// the built-in space is millions of addresses larger.
+	if !s.onlyExtra && (!s.extraV4.empty() || !s.extraV6.empty()) && s.rng.Float64() < s.extraShare {
+		useV6 := !s.extraV6.empty() && (s.extraV4.empty() || s.rng.Float64() < s.v6Share)
+		if useV6 {
+			return randomInNet(s.extraV6.nets[s.extraV6.pick(s.rng)], s.rng)
+		}
+		return randomInNet(s.extraV4.nets[s.extraV4.pick(s.rng)], s.rng)
+	}
+	builtinV6 := !s.v6Disabled && !s.v6.empty()
+	// With no IPv4 pool to fall back on (an IPv6-only source, or built-in
+	// IPv6 disabled with only extra IPv6 ranges), still draw IPv6 rather
+	// than indexing an empty IPv4 pool.
+	useV6 := builtinV6 && (s.v4.empty() || s.rng.Float64() < s.v6Share)
 	if !useV6 {
+		if s.v4.empty() {
+			// Only IPv6 pools remain.
+			if builtinV6 {
+				return s.drawBuiltinV6()
+			}
+			return randomInNet(s.extraV6.nets[s.extraV6.pick(s.rng)], s.rng)
+		}
 		return randomInNet(s.v4.nets[s.v4.pick(s.rng)], s.rng)
 	}
+	return s.drawBuiltinV6()
+}
+
+// drawBuiltinV6 returns one built-in IPv6 candidate, embedding a Cloudflare
+// IPv4 address in the low 32 bits for the edge prefixes.
+func (s *Source) drawBuiltinV6() net.IP {
 	i := s.v6.pick(s.rng)
 	n := s.v6.nets[i]
 	if !s.v6.embed[i] {
@@ -579,7 +655,7 @@ func (s *Source) NeighborsOf(ip net.IP, radius, limit int) []net.IP {
 }
 
 func (s *Source) contains(ip net.IP) bool {
-	for _, p := range []*pool{&s.v4, &s.v6} {
+	for _, p := range []*pool{&s.v4, &s.v6, &s.extraV4, &s.extraV6} {
 		for _, n := range p.nets {
 			if n.Contains(ip) {
 				return true
@@ -603,9 +679,10 @@ func randomInNet(n *net.IPNet, rng *rand.Rand) net.IP {
 		}
 		// Avoid .0 and .255 host bytes; Cloudflare does not serve them and
 		// probing them just burns budget.
-		if host&0xFF == 0 {
+		switch host & 0xFF {
+		case 0:
 			host |= 1
-		} else if host&0xFF == 0xFF {
+		case 0xFF:
 			host &= ^uint32(1)
 		}
 		out := make(net.IP, 4)

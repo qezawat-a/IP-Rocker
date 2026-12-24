@@ -383,6 +383,13 @@ fun SettingsScreen(
                     checked = settings.strict,
                     onCheckedChange = { v -> onChange { it.copy(strict = v) } },
                 )
+                SettingToggle(
+                    title = "Reputation check",
+                    subtitle = "Looks up proxy/VPN/Tor abuse flags for each surviving " +
+                        "address. Slows the finish a little; strict mode relies on it.",
+                    checked = settings.reputation,
+                    onCheckedChange = { v -> onChange { it.copy(reputation = v) } },
+                )
 		SettingToggle(
 		    title = "Sustained long test",
 		    subtitle = "Runs a 10-15 s download hold on the top survivors to catch " +

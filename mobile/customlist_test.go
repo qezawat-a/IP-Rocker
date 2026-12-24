@@ -20,6 +20,25 @@ func TestCustomRangesAnyFormatScans(t *testing.T) {
 	}
 }
 
+func TestReputationDefaultsOnAndToggleWorks(t *testing.T) {
+	opts, err := NewScanRequest().toOptions(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !opts.Reputation {
+		t.Error("app scans should run reputation lookups by default")
+	}
+	r := NewScanRequest()
+	r.SetReputation(false)
+	opts, err = r.toOptions(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opts.Reputation {
+		t.Error("SetReputation(false) must disable lookups")
+	}
+}
+
 func TestOnlyCustomWithNothingValidIsAClearError(t *testing.T) {
 	r := NewScanRequest()
 	r.SetOnlyExtra(true)

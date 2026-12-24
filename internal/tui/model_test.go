@@ -450,8 +450,12 @@ func TestConfigLinkPinsItsOwnPort(t *testing.T) {
 	if cfg.WebSocketPath != "/ws" {
 		t.Fatalf("path %q", cfg.WebSocketPath)
 	}
-	if !cfg.RequireWebSocket {
-		t.Fatal("a ws config did not make the upgrade check mandatory")
+	// A path from a config link must not force the upgrade mandatory: the
+	// upgrade is answered by the origin (e.g. a Worker panel), not the edge,
+	// so requiring it rejects every edge for Worker-fronted configs. This
+	// matches the CLI (-require-ws opt-in) and the mobile bridge.
+	if cfg.RequireWebSocket {
+		t.Fatal("a ws config link forced the upgrade check mandatory")
 	}
 }
 

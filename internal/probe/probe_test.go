@@ -92,10 +92,10 @@ func newEdge(t *testing.T, opts edgeOptions) (*httptest.Server, net.IP, int) {
 		if err != nil {
 			return
 		}
-		defer conn.Close()
+		defer func() { _ = conn.Close() }()
 		_, _ = buf.WriteString("HTTP/1.1 101 Switching Protocols\r\n" +
 			"Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
-		buf.Flush()
+		_ = buf.Flush()
 		time.Sleep(100 * time.Millisecond)
 	})
 
@@ -254,7 +254,7 @@ func TestProbeUnreachableAddress(t *testing.T) {
 		t.Fatal(err)
 	}
 	port := l.Addr().(*net.TCPAddr).Port
-	l.Close()
+	_ = l.Close()
 
 	cfg := baseConfig(port)
 	cfg.Timeout = time.Second
@@ -375,6 +375,49 @@ func TestDownloadEndpointErrorIsNonFatal(t *testing.T) {
 	}
 	if !strings.Contains(a.Note, "429") {
 		t.Errorf("note should mention the status, got %q", a.Note)
+	}
+}
+
+// An IPv6 candidate must be dialed over IPv6: the pinned transport used to
+// forward whatever network string the HTTP transport supplied (which
+// describes the URL hostname, not the target), leaving family selection to
+// platform heuristics. This drives a real HTTP probe against an IPv6
+// loopback edge in every mode.
+func TestProbeOverIPv6Loopback(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/cdn-cgi/trace", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("fl=1\nh=test\nip=::1\ncolo=FRA\nloc=DE\ntls=TLSv1.3\n"))
+	})
+	mux.HandleFunc("/__down", func(w http.ResponseWriter, r *http.Request) {
+		want, _ := strconv.Atoi(r.URL.Query().Get("bytes"))
+		if want <= 0 {
+			want = 1024
+		}
+		_, _ = w.Write(make([]byte, want))
+	})
+	ln, err := net.Listen("tcp", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	srv := httptest.NewUnstartedServer(mux)
+	srv.Listener = ln
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	v6port := ln.Addr().(*net.TCPAddr).Port
+	v6ip := net.ParseIP("::1")
+
+	for name, mode := range map[string]Mode{"http": ModeHTTP, "tls": ModeTLS, "tcp": ModeTCP} {
+		cfg := baseConfig(v6port)
+		cfg.Mode = mode
+		cfg.SNI = "speed.cloudflare.com"
+		cfg.Host = "speed.cloudflare.com"
+		if mode == ModeHTTP {
+			cfg.DownloadBytes = 64 * 1024
+		}
+		a := Probe(context.Background(), v6ip, cfg).Attempts[0]
+		if !a.Ok() {
+			t.Errorf("%s probe over IPv6 failed: %s", name, a.Err)
+		}
 	}
 }
 

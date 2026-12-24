@@ -100,7 +100,7 @@ jobs:
           if [ "${{ inputs.only_custom }}" = "true" ]; then
             ONLY_FLAG="-only-cidr"
           fi
-          ./iprocker \
+          ./iprocker -no-ui \
             -count 500 \
             -concurrency 100 \
             -timeout 6s \

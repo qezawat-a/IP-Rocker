@@ -154,6 +154,10 @@ class ScanSession private constructor(
                                 "No address answered. Your network may be blocking the whole range, " +
                                     "or the port and SNI do not match your config."
                             else -> "${report.cleanCount} usable addresses found."
+                        } + if (report.reputationError.isNotBlank()) {
+                            " Reputation provider unavailable — results are not verified clean."
+                        } else {
+                            ""
                         }
                         _state.update {
                             it.copy(

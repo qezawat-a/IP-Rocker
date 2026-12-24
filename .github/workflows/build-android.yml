@@ -42,10 +42,30 @@ jobs:
     env:
       VERSION: ${{ inputs.version || github.event.inputs.version || '1.0.0' }}
       ANDROID_VERSION_NAME: ${{ inputs.version || github.event.inputs.version || '1.0.0' }}
-      ANDROID_VERSION_CODE: "10000"
       KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
     steps:
       - uses: actions/checkout@v4
+      - name: Normalize version and derive versionCode
+        shell: bash
+        run: |
+          # Callers may pass "v1.2.3" (a git tag name) or "1.2.3"; artifact
+          # names always use the bare form. versionCode must increase with
+          # every release or Android/Play refuse the upgrade, so derive it
+          # from the version (major*10000 + minor*100 + patch) instead of a
+          # constant — a fixed code made successive releases uninstallable
+          # as updates.
+          v="${VERSION#v}"
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+          echo "ANDROID_VERSION_NAME=$v" >> "$GITHUB_ENV"
+          IFS=. read -r major minor patch <<< "$v"
+          if [[ "$major" =~ ^[0-9]+$ && "$minor" =~ ^[0-9]+$ && "$patch" =~ ^[0-9]+$ ]]; then
+            echo "ANDROID_VERSION_CODE=$((major * 10000 + minor * 100 + patch))" >> "$GITHUB_ENV"
+          else
+            echo "ANDROID_VERSION_CODE=$GITHUB_RUN_NUMBER" >> "$GITHUB_ENV"
+          fi
+      - name: Check Kotlin sources (braces, presets, bridge setters)
+        shell: bash
+        run: python3 scripts/verify-kotlin-braces.py
       - uses: actions/setup-go@v5
         with:
           # gomobile@latest now requires Go >= 1.25; the module still targets 1.24
@@ -79,6 +99,9 @@ jobs:
         env:
           GOTOOLCHAIN: auto
         run: |
+          # build_aar.sh stamps mobile.Version from IPROCKER_VERSION; without
+          # this the AAR always reported "dev".
+          export IPROCKER_VERSION="$VERSION"
           go install golang.org/x/mobile/cmd/gomobile@latest
           go install golang.org/x/mobile/cmd/gobind@latest
           export PATH="$PATH:$(go env GOPATH)/bin"
@@ -114,12 +137,15 @@ jobs:
             echo "ORG_GRADLE_PROJECT_KEY_PASSWORD=$key_password"
           } >> "$GITHUB_ENV"
 
-      - name: Lint, test, and build Android APKs
+      - name: Lint, test, and build Android APKs and AAB
         working-directory: android
         shell: bash
         run: |
           chmod +x gradlew
-          ./gradlew --no-daemon --stacktrace clean assembleDebug assembleRelease
+          # Unit tests and lint actually run here (the step used to only
+          # assemble, so Kotlin tests never executed in CI), and the release
+          # bundle (.aab) is produced alongside the APKs for Play upload.
+          ./gradlew --no-daemon --stacktrace clean lintDebug testDebugUnitTest assembleDebug assembleRelease bundleRelease
 
       - name: Prepare Android artifacts
         shell: bash
@@ -129,6 +155,9 @@ jobs:
             abi="$(basename "$apk" | sed -E 's/^app-(.*)-release\.apk$/\1/')"
             cp "$apk" "release-artifacts/IP-ROCKER-${VERSION}-android-${abi}.apk"
           done
+          aab="$(find android/app/build/outputs/bundle/release -name '*.aab' -print -quit)"
+          test -n "$aab"
+          cp "$aab" "release-artifacts/IP-ROCKER-${VERSION}-android-release.aab"
       - uses: actions/upload-artifact@v4
         with:
           name: android-release

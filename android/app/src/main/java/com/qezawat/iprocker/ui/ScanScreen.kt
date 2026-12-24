@@ -611,22 +611,5 @@ private fun shareText(context: Context, text: String) {
     context.startActivity(Intent.createChooser(intent, "Share IP list"))
 }
 
-/**
- * Writes text to a user-picked file via the storage access framework and returns
- * the resulting URI. Returns null if the user cancels the picker. Using SAF
- * (rather than a fixed path) avoids the scoped-storage restrictions on newer
- * Android and lets the user save working_ips.txt wherever they like.
- */
-private fun saveTextFile(context: Context, fileName: String, text: String): android.net.Uri? {
-    val resolver = context.contentResolver
-    val values = android.content.ContentValues().apply {
-        put(android.provider.MediaStore.Downloads.DISPLAY_NAME, fileName)
-        put(android.provider.MediaStore.Downloads.MIME_TYPE, "text/plain")
-    }
-    val collection = android.provider.MediaStore.Downloads.getContentUri("external")
-    val uri = resolver.insert(collection, values) ?: return null
-    resolver.openOutputStream(uri)?.use { out ->
-        out.write(text.toByteArray(Charsets.UTF_8))
-    }
-    return uri
-}
+// (File export goes through the SAF picker in ScanScreen above; there is
+// deliberately no MediaStore helper — an earlier copy was unused dead code.)

@@ -320,18 +320,32 @@ func dialTarget(ip net.IP, port int) string {
 	return net.JoinHostPort(ip.String(), strconv.Itoa(port))
 }
 
+// tcpNetwork names the dial network for a literal target address. Every dial
+// in this package pins an IP, so the family is known exactly; passing the
+// generic "tcp" (or, worse, whatever network string the HTTP transport hands
+// its DialContext) leaves address-family selection to resolver/happy-eyeballs
+// heuristics that behave differently across platforms, including gomobile's
+// Android Go runtime. Forcing tcp4/tcp6 makes an IPv6 candidate dial IPv6 on
+// every platform, which is the only way it can ever answer.
+func tcpNetwork(ip net.IP) string {
+	if ip.To4() != nil {
+		return "tcp4"
+	}
+	return "tcp6"
+}
+
 func probeTCP(ctx context.Context, ip net.IP, cfg Config) Attempt {
 	dialCtx, cancel := context.WithTimeout(ctx, cfg.Timeout)
 	defer cancel()
 
 	var d net.Dialer
 	start := time.Now()
-	conn, err := d.DialContext(dialCtx, "tcp", dialTarget(ip, cfg.Port))
+	conn, err := d.DialContext(dialCtx, tcpNetwork(ip), dialTarget(ip, cfg.Port))
 	if err != nil {
 		return Attempt{Err: cleanErr(err)}
 	}
 	lat := latencySample(time.Since(start))
-	conn.Close()
+	_ = conn.Close()
 	return Attempt{Latency: lat}
 }
 
@@ -348,12 +362,12 @@ func probeTLS(ctx context.Context, ip net.IP, sni string, cfg Config) Attempt {
 		},
 	}
 	start := time.Now()
-	conn, err := d.DialContext(dialCtx, "tcp", dialTarget(ip, cfg.Port))
+	conn, err := d.DialContext(dialCtx, tcpNetwork(ip), dialTarget(ip, cfg.Port))
 	if err != nil {
 		return Attempt{Err: cleanErr(err)}
 	}
 	lat := latencySample(time.Since(start))
-	conn.Close()
+	_ = conn.Close()
 	return Attempt{Latency: lat, TLSOk: true}
 }
 
@@ -362,8 +376,12 @@ func probeTLS(ctx context.Context, ip net.IP, sni string, cfg Config) Attempt {
 // config reaches a chosen edge.
 func pinnedTransport(ip net.IP, port int, sni string, insecure bool, timeout time.Duration) *http.Transport {
 	target := dialTarget(ip, port)
+	// The address being pinned is fixed, so its family is fixed too. Ignore
+	// the network string the transport passes in (it describes the URL host,
+	// not this target) and dial the target's own family.
+	network := tcpNetwork(ip)
 	return &http.Transport{
-		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			d := net.Dialer{Timeout: timeout}
 			return d.DialContext(ctx, network, target)
 		},
@@ -434,7 +452,7 @@ func probeHTTP(ctx context.Context, ip net.IP, sni string, cfg Config) Attempt {
 	lat := latencySample(time.Since(start))
 
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
-	resp.Body.Close()
+	_ = resp.Body.Close()
 
 	att := Attempt{
 		Latency:    lat,
@@ -608,7 +626,7 @@ func dialEdge(ctx context.Context, ip net.IP, sni string, cfg Config) (net.Conn,
 	target := dialTarget(ip, cfg.Port)
 	if isHTTPPort(cfg.Port) {
 		var d net.Dialer
-		return d.DialContext(ctx, "tcp", target)
+		return d.DialContext(ctx, tcpNetwork(ip), target)
 	}
 	d := tls.Dialer{
 		NetDialer: &net.Dialer{},
@@ -618,7 +636,7 @@ func dialEdge(ctx context.Context, ip net.IP, sni string, cfg Config) (net.Conn,
 			MinVersion:         tls.VersionTLS12,
 		},
 	}
-	return d.DialContext(ctx, "tcp", target)
+	return d.DialContext(ctx, tcpNetwork(ip), target)
 }
 
 // holdCheck opens a connection, waits, then confirms the peer is still
@@ -631,7 +649,7 @@ func holdCheck(ctx context.Context, ip net.IP, sni string, cfg Config) bool {
 	if err != nil {
 		return false
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	select {
 	case <-ctx.Done():
@@ -748,7 +766,7 @@ func LongTest(ctx context.Context, ip net.IP, sni, host string, cfg Config) Long
 		if err != nil {
 			return 0, time.Since(t0), errors.New(cleanErr(err))
 		}
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		n, err := io.Copy(io.Discard, io.LimitReader(resp.Body, limit))
 		dur := time.Since(t0)
 		if resp.StatusCode < 200 || resp.StatusCode >= 400 {
@@ -818,7 +836,7 @@ func warmSpeedConnection(ctx context.Context, client *http.Client, scheme string
 		return
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 8<<10))
-	resp.Body.Close()
+	_ = resp.Body.Close()
 }
 
 // measureDownload times a payload fetch through the pinned edge. host is the
@@ -840,7 +858,7 @@ func measureDownload(ctx context.Context, client *http.Client, scheme, host stri
 	if err != nil {
 		return 0, errors.New(cleanErr(err))
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
 		return 0, fmt.Errorf("HTTP %d from download endpoint", resp.StatusCode)
 	}
@@ -884,7 +902,7 @@ func fallbackDownload(ctx context.Context, ip net.IP, scheme string, cfg Config)
 	if err != nil {
 		return 0, errors.New(cleanErr(err))
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return 0, fmt.Errorf("HTTP %d from %s", resp.StatusCode, fallbackHost)
 	}
@@ -931,7 +949,7 @@ func measureUpload(ctx context.Context, client *http.Client, scheme, host string
 		return 0, errors.New(cleanErr(err))
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	elapsed := sampleDuration(time.Since(start))
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
@@ -951,7 +969,7 @@ func websocketCheck(ctx context.Context, ip net.IP, sni, host string, cfg Config
 	if err != nil {
 		return false
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	keyBytes := make([]byte, 16)
 	if _, err := rand.Read(keyBytes); err != nil {

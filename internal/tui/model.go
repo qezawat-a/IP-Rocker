@@ -580,6 +580,7 @@ func (m Model) startScan() (tea.Model, tea.Cmd) {
 	}
 
 	probeCfg := m.set.probeConfig(ports[0])
+	criteria := m.set.criteria()
 
 	// A config link pins SNI, host, path and port to the user's real front, so
 	// the scan measures exactly the path their traffic will take. Parsing it here
@@ -591,14 +592,27 @@ func (m Model) startScan() (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		ports = []int{probeCfg.Port}
+		// Mirror the CLI and mobile behaviour: a path that came from a config
+		// link stays a soft signal in strict mode (its upgrade is answered by
+		// the origin, e.g. a Worker panel), while a path set through the
+		// setup page keeps strict mode's requirement.
+		if probeCfg.WebSocketPath != "" {
+			criteria.RequireWebSocket = false
+		}
 	}
+	probeCfg.RequireWebSocket = criteria.RequireWebSocket
 
 	opts := scanner.Options{
 		Count:       m.set.count(),
 		Concurrency: m.set.workers(),
 		Ports:       ports,
 		Probe:       probeCfg,
-		Criteria:    m.set.criteria(),
+		Criteria:    criteria,
+		// Reputation lookups run in the TUI as they do in the Android app:
+		// the results and detail pages render verdicts, which are useless
+		// ("?") forever if the scan never asks. Best-effort: a provider
+		// outage surfaces as Report.ReputationError, not a failed scan.
+		Reputation: true,
 		Ranges: cfranges.Options{
 			IPv4:       m.set.ipv4(),
 			IPv6:       m.set.ipv6(),

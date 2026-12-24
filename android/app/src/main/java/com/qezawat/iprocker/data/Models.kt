@@ -49,6 +49,8 @@ data class ScanReport(
     val candidates: List<Candidate> = emptyList(),
     /** Every candidate that answered, before the Top N cut (Phase 1). */
     val answered: List<Candidate> = emptyList(),
+    /** Non-empty when reputation lookups were requested but the provider failed. */
+    @SerialName("reputation_error") val reputationError: String = "",
 ) {
     val clean: List<Candidate> get() = candidates.filter { it.healthy }
     val cleanCount: Int get() = clean.size

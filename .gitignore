@@ -4,6 +4,12 @@ local.properties
 .idea/
 *.iml
 .platform/
+# Built CLI binaries (12 MB each) were previously committed at the repo root
+# and in cmd/iprocker/; build fresh with `go build` / `make build`.
+/iprocker
+/ip-rocker
+/cmd/iprocker/iprocker
+dist/
 *.apk
 *.aab
 *.jks

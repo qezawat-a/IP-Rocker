@@ -46,6 +46,7 @@ type ProgressListener interface {
 // a struct literal across the boundary.
 type ScanRequest struct {
 	ipv6          bool
+	reputation    bool
 	count         int32
 	concurrency   int32
 	port          int32
@@ -89,6 +90,10 @@ func NewScanRequest() *ScanRequest {
 		// on either.
 		downloadBytes: 1024 * 1024,
 		uploadBytes:   0,
+		// Reputation lookups are on for app scans by default, matching the
+		// app's long-standing behaviour; the settings toggle (SetReputation)
+		// can turn them off for a faster, measurement-only scan.
+		reputation: true,
 	}
 }
 
@@ -123,9 +128,13 @@ func (r *ScanRequest) SetStrict(v bool)           { r.strict = v }
 func (r *ScanRequest) SetTopN(v int32)            { r.topN = v }
 func (r *ScanRequest) SetExportMode(v string)     { r.exportMode = v }
 func (r *ScanRequest) SetIPv6(v bool)             { r.ipv6 = v }
-func (r *ScanRequest) SetImportMode(v string)     { r.importMode = v }
-func (r *ScanRequest) SetExtraCIDRs(v string)     { r.extraCIDRs = v }
-func (r *ScanRequest) SetOnlyExtra(v bool)        { r.onlyExtra = v }
+
+// SetReputation toggles the per-address reputation lookup after ranking.
+// On by default for app scans; turning it off skips the provider entirely.
+func (r *ScanRequest) SetReputation(v bool)   { r.reputation = v }
+func (r *ScanRequest) SetImportMode(v string) { r.importMode = v }
+func (r *ScanRequest) SetExtraCIDRs(v string) { r.extraCIDRs = v }
+func (r *ScanRequest) SetOnlyExtra(v bool)    { r.onlyExtra = v }
 
 // ApplyConfigURL parses a VLESS, Trojan or VMess link and derives the SNI, Host,
 // WebSocket path and port from it, so the scan probes the exact front the user's
@@ -343,9 +352,7 @@ func (r *ScanRequest) toOptions(listener ProgressListener) (scanner.Options, err
 	}
 
 	opts := scanner.Options{
-		// Reputation is part of every app scan (see README). The app has no
-		// separate toggle yet, so it runs by default; strict mode relies on it.
-		Reputation:  true,
+		Reputation:  r.reputation,
 		Count:       int(r.count),
 		Concurrency: int(r.concurrency),
 		Ports:       ports,
@@ -411,12 +418,13 @@ func (r *ScanRequest) toOptions(listener ProgressListener) (scanner.Options, err
 
 func reportPayload(r *scanner.Report) map[string]any {
 	return map[string]any{
-		"tested":      r.Tested,
-		"hits":        r.Hits,
-		"duration_ms": r.Duration.Milliseconds(),
-		"candidates":  r.Candidates,
-		"clean_count": len(r.Clean()),
-		"answered":    r.Answered,
+		"tested":           r.Tested,
+		"hits":             r.Hits,
+		"duration_ms":      r.Duration.Milliseconds(),
+		"candidates":       r.Candidates,
+		"clean_count":      len(r.Clean()),
+		"answered":         r.Answered,
+		"reputation_error": r.ReputationError,
 	}
 }
 
